@@ -53,7 +53,35 @@ class WindowsNodeController:
         )
 
     def check_status(self) -> RemoteNodeStatus:
-        """Salt-okunur durum denetimi: çalışan hiçbir sürece veya VRAM'e dokunmaz."""
+        """Salt-okunur durum denetimi: Windows'ta kendi üzerindeysek SSH atmadan yerel durumu döner."""
+        if os.name == "nt":
+            lm_ok = False
+            gpu_line = ""
+            try:
+                with httpx.Client(timeout=2.0) as client:
+                    lm_ok = client.get("http://127.0.0.1:1234/v1/models").status_code == 200
+            except Exception:
+                lm_ok = False
+            try:
+                nv = subprocess.run(
+                    ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader"],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                )
+                if nv.returncode == 0 and nv.stdout.strip():
+                    gpu_line = nv.stdout.strip().splitlines()[0]
+            except Exception:
+                pass
+            return RemoteNodeStatus(
+                ssh_host="local-windows",
+                reachable=True,
+                lmstudio_online=lm_ok,
+                coddur_online=True,
+                coddur_url=f"http://127.0.0.1:{self.coddur_port}",
+                gpu_summary=gpu_line,
+            )
+
         coddur_ok = False
         try:
             with httpx.Client(timeout=2.5) as client:

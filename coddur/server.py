@@ -28,7 +28,7 @@ WEB_DIR = ROOT_DIR / "web"
 
 
 class CreateProjectRequest(BaseModel):
-    repo_url: str = Field(..., min_length=4)
+    repo_url: str = ""
     name: str = ""
     description: str = ""
     branch: str = "main"
@@ -58,8 +58,8 @@ class CreateTaskRequest(BaseModel):
     repo_url: str = ""
     profile: Optional[str] = None
     workspace: Optional[str] = None
-    test_cmd: str = ""
-    mode: str = "pipeline"  # "pipeline" | "single_aider"
+    test_cmd: str = "auto"
+    mode: str = "pipeline"  # "pipeline" (yazılım) | "research" (araştırma/rapor) | "single_aider"
     target_host: str = "local"  # "local" | "windows_5060"
     pipeline: Optional[List[Dict[str, Any]]] = None
     start_immediately: bool = False
@@ -101,21 +101,25 @@ def create_app() -> FastAPI:
             ws_clients.get(task_id, set()).discard(ws)
 
     def _launch_local_task(task: Dict[str, Any]) -> None:
-        mode = task.get("metadata", {}).get("mode", "pipeline")
-        if mode == "single_aider":
-            asyncio.create_task(
-                orchestrator.run_task(
-                    task["id"],
-                    on_log=lambda line: broadcast(task["id"], line),
-                )
-            )
-        else:
-            asyncio.create_task(
-                engine.run_pipeline_task(
-                    task["id"],
-                    on_log=lambda line: broadcast(task["id"], line),
-                )
-            )
+        async def _run_and_drain_queue(first_task: Dict[str, Any]) -> None:
+            current = first_task
+            while current:
+                mode = current.get("metadata", {}).get("mode", "pipeline")
+                if mode == "single_aider":
+                    await orchestrator.run_task(
+                        current["id"],
+                        on_log=lambda line, tid=current["id"]: broadcast(tid, line),
+                    )
+                else:
+                    await engine.run_pipeline_task(
+                        current["id"],
+                        on_log=lambda line, tid=current["id"]: broadcast(tid, line),
+                    )
+                # Bitince kuyrukta ("queued") bekleyen sıradaki görev varsa otomatik başlat
+                queued = [t for t in reversed(store.list_tasks(limit=30)) if t["status"] == "queued"]
+                current = queued[0] if queued else None
+
+        asyncio.create_task(_run_and_drain_queue(task))
 
     @app.get("/")
     async def index() -> FileResponse:
@@ -274,8 +278,8 @@ def create_app() -> FastAPI:
         project = store.get_project(req.project_id) if req.project_id else None
         target_host = req.target_host or (project["target_host"] if project else "local")
 
-        # Mac'ten Windows 5060 PC'ye uzaktan görev iletimi
-        if target_host == "windows_5060":
+        # Mac'ten Windows 5060 PC'ye uzaktan görev iletimi (zaten Windows'taysak doğrudan yerel çalışır!)
+        if target_host == "windows_5060" and os.name != "nt":
             wake = await asyncio.to_thread(windows_node.ensure_services_running)
             if not wake.get("ok"):
                 raise HTTPException(status_code=503, detail=wake.get("message", "Windows 5060 erişilemiyor"))
@@ -324,7 +328,9 @@ def create_app() -> FastAPI:
         )
 
         if req.start_immediately:
-            _launch_local_task(task)
+            running_now = [t for t in store.list_tasks(limit=20) if t["status"] == "running"]
+            if not running_now:
+                _launch_local_task(task)
         return task
 
     @app.get("/api/tasks/{task_id}")

@@ -399,17 +399,110 @@ class PipelineEngine:
         raw_pipeline = (project["pipeline"] if project else None) or task.get("metadata", {}).get("pipeline")
         stages = merge_pipeline_with_defaults(raw_pipeline)
         by_role = {s.role: s for s in stages if s.enabled}
+        task_mode = str(task.get("metadata", {}).get("mode", "pipeline"))
 
         workspace = Path(task["workspace"]).expanduser().resolve()
         repo_url = (project["repo_url"] if project else "") or task.get("metadata", {}).get("repo_url", "")
         branch = (project["branch"] if project else "main") or "main"
-        test_cmd = task["test_cmd"] or (project["test_cmd"] if project else "")
+        test_cmd = task["test_cmd"] or (project["test_cmd"] if project else "auto")
         max_fix_cycles = int(project["max_fix_cycles"]) if project else 4
         call_counts: Dict[str, int] = {}
 
         self.store.update_status(task_id, "running", current_stage="setup")
         active_wt: Optional[TaskWorktree] = None
         try:
+            # --- ARAŞTIRMA & RAPOR MODU (Kodlama / Aider olmadan saf çoklu ajan orkestrasyonu) ---
+            if task_mode == "research":
+                workspace.mkdir(parents=True, exist_ok=True)
+                project_key = task.get("project_id") or workspace.name
+                proj_id = task.get("project_id", "")
+                uncensored_stage = by_role.get("uncensored")
+                sage_block = self.memory.format_recall_block(project_key, task["goal"], limit=5)
+
+                # 1. Araştırmacı
+                research_out = ""
+                if "researcher" in by_role:
+                    self.store.update_status(task_id, "running", current_stage="research:researcher")
+                    await self._log(task_id, f"[research] Araştırmacı çalışıyor ({by_role['researcher'].model})...", on_log)
+                    research_out = await self._call_chat_stage(
+                        by_role["researcher"],
+                        f"Araştırma Hedefi:\n{task['goal']}\n\n{sage_block}",
+                        call_counts,
+                        task_id=task_id,
+                        project_id=proj_id,
+                        uncensored_fallback=uncensored_stage,
+                        on_log=on_log,
+                    )
+
+                # 2. Baş Komutan alt araştırma başlıklarını (TODO) çıkarır
+                todos = [{"assigned_to": "researcher", "title": task["goal"]}]
+                if "lead" in by_role:
+                    self.store.update_status(task_id, "running", current_stage="research:lead")
+                    await self._log(task_id, f"[research] Baş Komutan araştırma planı çıkarıyor ({by_role['lead'].model})...", on_log)
+                    plan_text = await self._call_chat_stage(
+                        by_role["lead"],
+                        f"Araştırma Hedefi:\n{task['goal']}\n\nÖn Bulgular:\n{research_out}\n\n"
+                        "Bunu 3-5 derin araştırma/analiz alt başlığına böl (`1. [researcher] ...`, `2. [uncensored] ...`).",
+                        call_counts,
+                        task_id=task_id,
+                        project_id=proj_id,
+                        uncensored_fallback=uncensored_stage,
+                        on_log=on_log,
+                    )
+                    todos = parse_commander_todos(plan_text, task["goal"])
+
+                steps_state = [
+                    {"index": i + 1, "title": t["title"], "assigned_to": t["assigned_to"], "status": "pending", "attempts": 1}
+                    for i, t in enumerate(todos)
+                ]
+                self.store.set_steps(task_id, steps_state)
+
+                # 3. Her alt başlığı atanan uzman modele (model bazlı gruplu) çözdür
+                sections: List[str] = []
+                for step in steps_state:
+                    if task_id in self._cancelled:
+                        return "stopped"
+                    step["status"] = "running"
+                    self.store.set_steps(task_id, steps_state)
+                    role_name = str(step["assigned_to"])
+                    stage_obj = by_role.get(role_name) or by_role.get("researcher") or by_role.get("lead")
+                    if stage_obj:
+                        self.store.update_status(task_id, "running", current_stage=f"research:{stage_obj.role}")
+                        ans = await self._call_chat_stage(
+                            stage_obj,
+                            f"Ana Araştırma Konusu: {task['goal']}\nAlt Başlık: {step['title']}\n\nDetaylı, kanıta dayalı analiz yaz.",
+                            call_counts,
+                            task_id=task_id,
+                            project_id=proj_id,
+                            uncensored_fallback=uncensored_stage,
+                            on_log=on_log,
+                        )
+                        sections.append(f"## {step['index']}. {step['title']}\n\n{ans}")
+                    step["status"] = "done"
+                    self.store.set_steps(task_id, steps_state)
+
+                # 4. Son Sentez Raporu (Baş Komutan)
+                final_report = "\n\n".join(sections)
+                if "lead" in by_role and sections:
+                    self.store.update_status(task_id, "running", current_stage="research:synthesis")
+                    final_report = await self._call_chat_stage(
+                        by_role["lead"],
+                        f"Ana Araştırma Konusu: {task['goal']}\n\nAlt Raporlar:\n{final_report[:10000]}\n\n"
+                        "Bunları tek bir net, çelişkileri ayıklanmış nihai raporda sentezle.",
+                        call_counts,
+                        task_id=task_id,
+                        project_id=proj_id,
+                        uncensored_fallback=uncensored_stage,
+                        on_log=on_log,
+                    )
+
+                report_path = workspace / f"rapor-{task_id}.md"
+                report_path.write_text(final_report, encoding="utf-8")
+                self.memory.remember(project_key, "research-report", task["goal"][:120], final_report[:2000], [report_path.name])
+                self.store.update_status(task_id, "completed", current_stage="done")
+                await self._log(task_id, f"[research] Nihai rapor kaydedildi: {report_path}", on_log)
+                return "completed"
+
             prep_msg = self._prepare_workspace(workspace, repo_url, branch)
             await self._log(task_id, f"[setup] {prep_msg}", on_log)
 

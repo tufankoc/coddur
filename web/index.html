@@ -128,43 +128,77 @@
 
       <!-- GÖRÜNÜM 1: KOMUTA & SOHBET ODASI -->
       <section id="view-warroom" class="view-pane flex-1 overflow-y-auto p-5 space-y-5">
-        <!-- Hızlı Görev Gönderim Çubuğu -->
-        <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4 shadow-sm">
+        <!-- Görünür Bildirim / Hata Şeridi -->
+        <div id="toast-bar" class="hidden rounded-xl px-4 py-2.5 text-xs font-medium border"></div>
+
+        <!-- Hızlı Görev Gönderim Çubuğu + Doğrudan Model & Mod Seçimi -->
+        <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4 shadow-sm space-y-3">
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">
             <div class="lg:col-span-7">
-              <label class="block text-[11px] font-medium text-zinc-400 mb-1">Ana Hedef (İstenen Son Çıktı)</label>
-              <textarea id="goal" rows="2" placeholder="Baş Komutan'a hedefi verin — sistem TODO çıkarıp sırayla uygular, test eder, sansürde kurtarıcıya geçer..." class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-indigo-500 transition"></textarea>
+              <label class="block text-[11px] font-medium text-zinc-400 mb-1">Ana Hedef (Yazılım veya Araştırma — İstenen Son Çıktı)</label>
+              <textarea id="goal" rows="2" placeholder="Örn: Kişisel sitemi Tailwind + SEO uyumlu tasarla... veya X konusunda derin araştırma raporu çıkar..." class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-indigo-500 transition"></textarea>
             </div>
             <div class="lg:col-span-5 grid grid-cols-2 gap-2.5">
               <div>
-                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Çalışma Makinesi</label>
-                <select id="target-host" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500">
-                  <option value="local">Bu Makine (Local)</option>
-                  <option value="windows_5060">Windows 5060 PC</option>
+                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Görev Modu</label>
+                <select id="task-mode" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500">
+                  <option value="pipeline">Yazılım / Kodlama (Aider)</option>
+                  <option value="research">Derin Araştırma & Rapor</option>
                 </select>
               </div>
               <div>
-                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Doğrulama / Test</label>
-                <input id="test-cmd" value="auto" placeholder="auto (repodan otomatik algılar)" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500" />
+                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Çalışma Makinesi</label>
+                <select id="target-host" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500">
+                  <option value="windows_5060">Windows 5060 PC</option>
+                  <option value="local">Bu Makine (Local)</option>
+                </select>
               </div>
               <div class="col-span-2 flex items-end gap-2">
-                <button id="btn-send" class="flex-1 py-2 px-4 rounded-xl text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-zinc-950 transition shadow-sm shadow-sky-500/20">Gönder & Otonom Başlat</button>
-                <button id="btn-queue" class="py-2 px-3 rounded-xl text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition">Kuyruğa Ekle</button>
+                <button id="btn-send" class="flex-1 py-2 px-4 rounded-xl text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-zinc-950 transition shadow-sm shadow-sky-500/20">Gönder & Başlat</button>
+                <button id="btn-queue" class="py-2 px-3 rounded-xl text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition">Bundan Sonraya Aktar</button>
               </div>
             </div>
           </div>
+
+          <!-- Doğrudan Ana Ekranda Hızlı Model Seçiciler -->
+          <div class="pt-3 border-t border-white/5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
+            <div>
+              <label class="block text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Baş Komutan</label>
+              <select id="quick-model-lead" class="w-full rounded-lg bg-zinc-950 border border-white/10 px-2.5 py-1.5 text-[11px] font-mono text-zinc-200"></select>
+            </div>
+            <div>
+              <label class="block text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Araştırmacı</label>
+              <select id="quick-model-researcher" class="w-full rounded-lg bg-zinc-950 border border-white/10 px-2.5 py-1.5 text-[11px] font-mono text-zinc-200"></select>
+            </div>
+            <div>
+              <label class="block text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Kodlayıcı / Uygulayıcı</label>
+              <select id="quick-model-coder" class="w-full rounded-lg bg-zinc-950 border border-white/10 px-2.5 py-1.5 text-[11px] font-mono text-zinc-200"></select>
+            </div>
+            <div>
+              <label class="block text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Sansürsüz Kurtarıcı</label>
+              <select id="quick-model-uncensored" class="w-full rounded-lg bg-zinc-950 border border-white/10 px-2.5 py-1.5 text-[11px] font-mono text-zinc-200"></select>
+            </div>
+            <div>
+              <button id="btn-open-pipeline-tab" class="w-full py-1.5 px-3 rounded-lg text-[11px] font-medium bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-300 transition">Tüm Prompt & Ayarlar →</button>
+            </div>
+          </div>
+          <input id="test-cmd" type="hidden" value="auto" />
         </div>
 
-        <!-- Alt Asimetrik 2 Sütun: Sol (Görevler + TODO), Sağ (Şeffaf War Room + Log) -->
+        <!-- Alt Asimetrik 2 Sütun: Sol (Aktif Görev + Sıra + TODO), Sağ (Şeffaf War Room + Log) -->
         <div class="grid grid-cols-1 xl:grid-cols-12 gap-5">
-          <!-- Sol: Görevler & TODO -->
+          <!-- Sol: Aktif Görev, Sıradakiler & TODO -->
           <div class="xl:col-span-4 space-y-5">
-            <div class="rounded-2xl bg-zinc-900/70 border border-white/10 p-4">
-              <div class="flex items-center justify-between mb-3">
-                <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Görev Geçmişi</h2>
+            <div class="rounded-2xl bg-zinc-900/70 border border-white/10 p-4 space-y-3">
+              <div class="flex items-center justify-between">
+                <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Aktif Görev</h2>
                 <span id="tasks-count" class="text-[11px] font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300">0</span>
               </div>
-              <div id="tasks-list" class="space-y-2 max-h-64 overflow-y-auto text-xs text-zinc-500">Henüz görev yok.</div>
+              <div id="active-task-box" class="text-xs text-zinc-500">Şu an çalışan görev yok.</div>
+              <div id="queue-section" class="hidden pt-3 border-t border-white/10">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 mb-2">Bundan Sonra (Sırada)</div>
+                <div id="tasks-queue-list" class="space-y-1.5"></div>
+              </div>
             </div>
 
             <div class="rounded-2xl bg-zinc-900/70 border border-white/10 p-4">
@@ -172,7 +206,7 @@
                 <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Baş Komutan TODO Tahtası</h2>
                 <span id="active-stage-badge" class="text-[11px] font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400">—</span>
               </div>
-              <div id="pane-todos" class="space-y-2 text-xs text-zinc-500">Bir görev seçin veya başlatın.</div>
+              <div id="pane-todos" class="space-y-2 text-xs text-zinc-500">Bir görev başladığında adımlar burada görünecek.</div>
             </div>
           </div>
 
@@ -290,9 +324,9 @@
       </div>
       <form id="proj-form" class="p-6 space-y-4">
         <div>
-          <label class="block text-xs font-medium text-zinc-300 mb-1">GitHub Repo Linki <span class="text-red-400">*</span></label>
-          <input id="m-proj-repo" required placeholder="https://github.com/tufankoc/coddur" class="w-full rounded-xl bg-zinc-950 border border-indigo-500/50 px-3.5 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-indigo-400" />
-          <p class="text-[11px] text-zinc-500 mt-1">Linki yapıştırınca proje adı otomatik dolar; tüm ajan süreci bu repo üzerinden ilerler.</p>
+          <label class="block text-xs font-medium text-zinc-300 mb-1">GitHub Repo Linki <span class="text-zinc-500">(yazılım projesi ise gir; araştırma için boş bırakabilirsin)</span></label>
+          <input id="m-proj-repo" placeholder="https://github.com/tufankoc/..." class="w-full rounded-xl bg-zinc-950 border border-indigo-500/50 px-3.5 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-indigo-400" />
+          <p class="text-[11px] text-zinc-500 mt-1">GitHub linki girersen proje adı otomatik dolar ve tüm yazılım süreci bu repo üzerinden ilerler.</p>
         </div>
         <div>
           <label class="block text-xs font-medium text-zinc-300 mb-1">Proje Adı <span class="text-zinc-500">(otomatik dolar, değiştirebilirsin)</span></label>
@@ -317,6 +351,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 </html>

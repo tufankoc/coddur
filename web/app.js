@@ -26,6 +26,19 @@ function on(id, evt, fn) {
   if (el) el.addEventListener(evt, fn);
 }
 
+function showToast(message, kind = "info") {
+  const bar = document.getElementById("toast-bar");
+  if (!bar) return;
+  bar.textContent = message;
+  bar.className =
+    kind === "err"
+      ? "rounded-xl px-4 py-2.5 text-xs font-medium bg-red-500/15 border border-red-500/40 text-red-200"
+      : kind === "ok"
+      ? "rounded-xl px-4 py-2.5 text-xs font-medium bg-emerald-500/15 border border-emerald-500/40 text-emerald-200"
+      : "rounded-xl px-4 py-2.5 text-xs font-medium bg-sky-500/15 border border-sky-500/40 text-sky-200";
+  setTimeout(() => bar.classList.add("hidden"), 6000);
+}
+
 function escapeHtml(str) {
   return String(str || "")
     .replace(/&/g, "&amp;")
@@ -239,8 +252,11 @@ async function loadLMInventory() {
       );
     }
 
-    // Pipeline editor'daki model dropdown'larını güncel listeyle tazele
-    if (currentPipeline.length) renderPipelineEditor(currentPipeline);
+    // Pipeline editor ve ana ekran hızlı model dropdown'larını güncel listeyle tazele
+    if (currentPipeline.length) {
+      renderPipelineEditor(currentPipeline);
+      syncQuickModelSelectors();
+    }
   } catch (e) {
     console.error("LM inventory err:", e);
   }
@@ -362,40 +378,97 @@ async function loadProjects() {
   if (!activeProjectId && projects.length) selectProject(projects[0].id);
 }
 
-// --- Görevler, TODO Tahtası ve War Room ---
-async function loadTasks() {
-  const list = document.getElementById("tasks-list");
-  const { tasks } = await fetchJSON("/api/tasks");
-  document.getElementById("tasks-count").textContent = String(tasks.length);
-  if (!tasks.length) {
-    list.innerHTML = '<div class="text-xs text-zinc-500">Henüz görev yok.</div>';
-    return;
-  }
-  list.innerHTML = "";
-  tasks.forEach((t) => {
-    const active = t.id === activeTaskId;
-    const statusCls =
-      t.status === "completed"
-        ? "text-emerald-400"
-        : t.status === "running"
-        ? "text-sky-400"
-        : t.status === "failed"
-        ? "text-red-400"
-        : "text-zinc-400";
-    const el = document.createElement("button");
-    el.className = active
-      ? "w-full text-left p-2.5 rounded-xl bg-sky-500/15 border border-sky-500/40 transition"
-      : "w-full text-left p-2.5 rounded-xl bg-zinc-950/60 hover:bg-white/5 border border-white/5 transition";
-    el.innerHTML = `
-      <div class="text-xs font-medium text-white line-clamp-2">${escapeHtml(t.goal)}</div>
-      <div class="flex items-center justify-between text-[11px] mt-1">
-        <span class="font-mono text-zinc-500">${t.id}</span>
-        <span class="font-medium ${statusCls}">${escapeHtml(t.status)}${t.current_stage ? ` • ${escapeHtml(t.current_stage)}` : ""}</span>
-      </div>
-    `;
-    el.addEventListener("click", () => watchTask(t.id));
-    list.appendChild(el);
+function syncQuickModelSelectors() {
+  ["lead", "researcher", "coder", "uncensored"].forEach((role) => {
+    const sel = document.getElementById(`quick-model-${role}`);
+    if (!sel) return;
+    const stage = currentPipeline.find((s) => s.role === role);
+    const modelSet = new Set(availableModels);
+    if (stage && stage.model) modelSet.add(stage.model);
+    sel.innerHTML = Array.from(modelSet)
+      .map((m) => `<option value="${escapeHtml(m)}" ${stage && m === stage.model ? "selected" : ""}>${escapeHtml(m)}</option>`)
+      .join("");
+    sel.onchange = () => {
+      if (stage) {
+        stage.model = sel.value;
+        if (role === "coder") stage.editor_model = sel.value;
+        renderPipelineEditor(currentPipeline);
+      }
+    };
   });
+}
+
+// --- Aktif Görev, Sıradakiler, TODO Tahtası ve War Room ---
+async function loadTasks() {
+  const activeBox = document.getElementById("active-task-box");
+  const queueSec = document.getElementById("queue-section");
+  const queueList = document.getElementById("tasks-queue-list");
+  const { tasks } = await fetchJSON("/api/tasks");
+
+  const running = tasks.find((t) => t.status === "running");
+  const queued = tasks.filter((t) => t.status === "queued");
+  const latest = running || queued[0] || tasks[0] || null;
+  document.getElementById("tasks-count").textContent = running ? "1 aktif" : `${queued.length} sırada`;
+
+  if (running) {
+    activeBox.innerHTML = `
+      <div class="p-3 rounded-xl bg-sky-500/10 border border-sky-500/30 space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[10px] font-semibold uppercase tracking-wider text-sky-300">● ÇALIŞIYOR (${escapeHtml(running.current_stage || "aktif")})</span>
+          <span class="text-[10px] font-mono text-zinc-400">${running.id}</span>
+        </div>
+        <div class="text-xs font-medium text-white">${escapeHtml(running.goal)}</div>
+        <div class="flex gap-2 pt-1">
+          <button id="btn-focus-running" class="flex-1 py-1 px-2.5 rounded-lg text-[11px] bg-white/10 hover:bg-white/15 text-white">Canlı İzle</button>
+          <button id="btn-kill-running" class="py-1 px-2.5 rounded-lg text-[11px] bg-red-500/20 hover:bg-red-500/30 text-red-200 border border-red-500/30">Sonlandır</button>
+        </div>
+      </div>`;
+    on("btn-focus-running", "click", () => watchTask(running.id));
+    on("btn-kill-running", "click", async () => {
+      await fetchJSON(`/api/tasks/${running.id}/stop`, { method: "POST" });
+      showToast(`Görev sonlandırıldı (${running.id}).`, "info");
+      await loadTasks();
+    });
+  } else if (latest) {
+    activeBox.innerHTML = `
+      <div class="p-3 rounded-xl bg-zinc-950/70 border border-white/10 space-y-1.5">
+        <div class="flex items-center justify-between">
+          <span class="text-[10px] font-mono text-zinc-400">Son: ${escapeHtml(latest.status)}</span>
+          <span class="text-[10px] font-mono text-zinc-500">${latest.id}</span>
+        </div>
+        <div class="text-xs text-zinc-200 line-clamp-2">${escapeHtml(latest.goal)}</div>
+        <button id="btn-focus-latest" class="mt-1 py-1 px-2.5 rounded-lg text-[11px] bg-zinc-800 hover:bg-zinc-700 text-zinc-200">Konuşmaları Göster</button>
+      </div>`;
+    on("btn-focus-latest", "click", () => watchTask(latest.id));
+  } else {
+    activeBox.innerHTML = '<div class="text-xs text-zinc-500">Şu an çalışan görev yok. Yukarıdan hedef gönderin.</div>';
+  }
+
+  if (queued.length) {
+    queueSec.classList.remove("hidden");
+    queueList.innerHTML = queued
+      .map(
+        (q, i) => `
+        <div class="p-2 rounded-lg bg-zinc-950/60 border border-white/5 flex items-center justify-between gap-2">
+          <span class="text-[11px] text-zinc-300 truncate">${i + 1}. ${escapeHtml(q.goal)}</span>
+          <button data-start-q="${q.id}" class="shrink-0 px-2 py-0.5 rounded bg-indigo-600/80 hover:bg-indigo-500 text-[10px] text-white">Başlat</button>
+        </div>`
+      )
+      .join("");
+    queueList.querySelectorAll("[data-start-q]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        await fetchJSON(`/api/tasks/${btn.dataset.startQ}/start`, { method: "POST" });
+        watchTask(btn.dataset.startQ);
+        loadTasks();
+      })
+    );
+  } else {
+    queueSec.classList.add("hidden");
+  }
+
+  if (!activeTaskId && latest) {
+    watchTask(latest.id);
+  }
 }
 
 function renderTodos(steps) {
@@ -499,32 +572,46 @@ async function watchTask(taskId) {
 
 async function submitTask(startImmediately) {
   const goal = document.getElementById("goal").value.trim();
-  if (!goal) return;
+  if (!goal) {
+    showToast("Önce bir hedef yazın.", "err");
+    return;
+  }
+  const mode = document.getElementById("task-mode").value || "pipeline";
   const proj = projectsCache.find((p) => p.id === activeProjectId);
-  if (!proj) {
-    alert("Önce bir proje seçin veya '+ Yeni Proje' ile GitHub reposu oluşturun.");
+  if (!proj && mode !== "research") {
+    showToast("Yazılım görevi için önce bir proje seçin veya '+ Yeni Proje' ile ekleyin.", "err");
     openProjModal();
     return;
   }
   const payload = {
     goal,
-    project_id: proj.id,
-    repo_url: proj.repo_url,
-    test_cmd: document.getElementById("test-cmd").value.trim(),
+    project_id: proj ? proj.id : "",
+    repo_url: proj ? proj.repo_url : "",
+    test_cmd: document.getElementById("test-cmd").value.trim() || "auto",
     target_host: document.getElementById("target-host").value,
-    mode: "pipeline",
+    mode,
     pipeline: readPipelineFromEditor(),
     start_immediately: startImmediately,
   };
-  const res = await fetchJSON("/api/tasks", { method: "POST", body: JSON.stringify(payload) });
-  document.getElementById("goal").value = "";
-  if (res.forwarded_to) {
-    alert(`Görev Windows 5060 PC'ye iletildi: ${res.forwarded_to} (ID: ${res.task.id})`);
-    return;
+  try {
+    const res = await fetchJSON("/api/tasks", { method: "POST", body: JSON.stringify(payload) }, 15000);
+    document.getElementById("goal").value = "";
+    if (res.forwarded_to) {
+      showToast(`Görev Windows 5060 PC'ye iletildi (ID: ${res.task.id}).`, "ok");
+      return;
+    }
+    showToast(startImmediately ? `Görev başlatıldı (${res.id}).` : `Sıraya alındı — aktif görev bitince başlayacak (${res.id}).`, "ok");
+    await loadTasks();
+    watchTask(res.id);
+  } catch (err) {
+    showToast(`Gönderilemedi: ${err.message}`, "err");
   }
-  await loadTasks();
-  watchTask(res.id);
 }
+
+on("btn-open-pipeline-tab", "click", () => {
+  const btn = document.querySelector('[data-view="pipeline"]');
+  if (btn) btn.click();
+});
 
 // --- Buton Bağlantıları ---
 document.getElementById("btn-send").addEventListener("click", () => submitTask(true));
@@ -602,7 +689,10 @@ async function init() {
     loadWindowsStatus(),
     loadLMInventory(),
   ]);
-  if (currentPipeline.length) renderPipelineEditor(currentPipeline);
+  if (currentPipeline.length) {
+    renderPipelineEditor(currentPipeline);
+    syncQuickModelSelectors();
+  }
   setInterval(() => {
     if (document.visibilityState === "visible") {
       Promise.allSettled([loadTasks(), loadLMInventory(), activeTaskId ? loadWarRoomMessages() : Promise.resolve()]);
