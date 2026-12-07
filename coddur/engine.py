@@ -10,11 +10,15 @@ from typing import Awaitable, Callable, Dict, List, Optional
 
 import httpx
 
-from coddur.config import CoddurConfig, ModelProfile
+from coddur.config import CoddurConfig, DEFAULT_DATA_DIR, ModelProfile
+from coddur.guards import RepetitionGuard, review_workspace_diff
 from coddur.lmstudio import LMStudioBridge
+from coddur.memory import SageMemory
 from coddur.orchestrator import build_aider_command, build_aider_env
 from coddur.pipeline import AgentStage, merge_pipeline_with_defaults
+from coddur.safety import check_command_safety
 from coddur.store import TaskStore
+from coddur.worktree import TaskWorktree, cleanup_task_worktree, create_task_worktree
 
 LogCallback = Callable[[str], Awaitable[None]]
 
@@ -73,9 +77,10 @@ class PipelineEngine:
             `escalate_after_failures` hata sonrası ve `max_calls_per_run` bütçesi içinde
     """
 
-    def __init__(self, config: CoddurConfig, store: TaskStore):
+    def __init__(self, config: CoddurConfig, store: TaskStore, memory: Optional[SageMemory] = None):
         self.config = config
         self.store = store
+        self.memory = memory or SageMemory(DEFAULT_DATA_DIR / "sage_memory.db")
         self.lmstudio = LMStudioBridge(
             base_url=config.lmstudio.base_url,
             api_key=config.lmstudio.api_key,
@@ -166,6 +171,9 @@ class PipelineEngine:
     async def _run_shell_test(self, task_id: str, workspace: Path, test_cmd: str) -> tuple[bool, str]:
         if not test_cmd.strip():
             return True, "Test komutu tanımlı değil; atlandı."
+        risk = check_command_safety(test_cmd)
+        if not risk.allowed:
+            return False, risk.reason
         proc = await asyncio.create_subprocess_shell(
             test_cmd,
             cwd=str(workspace),
@@ -252,11 +260,26 @@ class PipelineEngine:
         call_counts: Dict[str, int] = {}
 
         self.store.update_status(task_id, "running", current_stage="setup")
+        active_wt: Optional[TaskWorktree] = None
         try:
             prep_msg = self._prepare_workspace(workspace, repo_url, branch)
             await self._log(task_id, f"[setup] {prep_msg}", on_log)
 
-            snapshot = _collect_repo_snapshot(workspace)
+            # Agora kalıbı: ana dalı kirletmeden görev için izole git worktree aç
+            use_worktree = bool(task.get("metadata", {}).get("use_worktree", True))
+            run_dir = workspace
+            if use_worktree:
+                active_wt = create_task_worktree(workspace, task_id)
+                run_dir = active_wt.worktree_path
+                if active_wt.worktree_path != workspace:
+                    await self._log(task_id, f"[worktree] İzole dal açıldı: {active_wt.branch} ({run_dir})", on_log)
+
+            project_key = task.get("project_id") or repo_url or workspace.name
+            sage_block = self.memory.format_recall_block(project_key, task["goal"], limit=5)
+            snapshot = _collect_repo_snapshot(run_dir)
+            if sage_block:
+                snapshot = f"{sage_block}\n\n{snapshot}"
+                await self._log(task_id, "[sage] Önceki oturumlardan ilgili proje hafızası yüklendi.", on_log)
 
             # 1. Araştırmacı
             research_notes = ""
@@ -303,6 +326,7 @@ class PipelineEngine:
                 instruction = f"Ana Hedef: {task['goal']}\nSıradaki Adım ({step['index']}/{len(steps_state)}): {step['title']}"
                 consecutive_failures = 0
                 passed = False
+                loop_guard = RepetitionGuard(max_consecutive=3)
 
                 for attempt in range(1, max_fix_cycles + 2):
                     if task_id in self._cancelled:
@@ -312,16 +336,31 @@ class PipelineEngine:
 
                     self.store.update_status(task_id, "running", current_stage=f"coder:{step['index']}")
                     await self._log(task_id, f"[coder] Adım {step['index']} deneme {attempt}: {step['title']}", on_log)
-                    await self._run_coder_step(task_id, workspace, coder, instruction, test_cmd, on_log)
+                    await self._run_coder_step(task_id, run_dir, coder, instruction, test_cmd, on_log)
 
                     self.store.update_status(task_id, "running", current_stage=f"tester:{step['index']}")
-                    ok, test_out = await self._run_shell_test(task_id, workspace, test_cmd)
+                    ok, test_out = await self._run_shell_test(task_id, run_dir, test_cmd)
                     await self._log(task_id, f"[tester] Sonuç: {'PASS' if ok else 'FAIL'}", on_log)
+
                     if ok:
-                        passed = True
-                        break
+                        findings = review_workspace_diff(run_dir)
+                        high_findings = [f for f in findings if f.severity == "high"]
+                        if high_findings:
+                            ok = False
+                            test_out = "Chimera Diff İnceleme Engeli:\n" + "\n".join(f.message for f in high_findings)
+                            await self._log(task_id, f"[diff-review] {test_out}", on_log)
+                        else:
+                            passed = True
+                            break
 
                     consecutive_failures += 1
+                    loop_res = loop_guard.observe(f"step:{step['index']}", test_out)
+                    if loop_res.action == "cut":
+                        await self._log(task_id, f"[loop-guard] Kısır döngü kesildi: {loop_res.reason}", on_log)
+                        self.memory.remember(project_key, "loop-cut", step["title"], f"{loop_res.reason}\n{test_out[:600]}")
+                        break
+                    steer_note = f"\nDİKKAT: {loop_res.reason}" if loop_res.action == "steer" else ""
+
                     # Yüksek maliyetli dış danışman SADECE yerel modeller üst üste takıldığında çağrılır
                     if (
                         advisor
@@ -335,7 +374,7 @@ class PipelineEngine:
                             f"Hedef: {task['goal']}\nTakılan Adım: {step['title']}\nTest Hatası:\n{test_out}",
                             call_counts,
                         )
-                        instruction = f"Üst Danışman Çözümü:\n{advice}\n\nBunu uygula ve testleri geçir."
+                        instruction = f"Üst Danışman Çözümü:\n{advice}\n\nBunu uygula ve testleri geçir.{steer_note}"
                     elif fixer and attempt <= max_fix_cycles:
                         self.store.update_status(task_id, "running", current_stage=f"fixer:{step['index']}")
                         await self._log(task_id, f"[fixer] Hata analiz ediliyor ({fixer.model})...", on_log)
@@ -344,9 +383,9 @@ class PipelineEngine:
                             f"Adım: {step['title']}\nTest Komutu: {test_cmd}\nHata Çıktısı:\n{test_out}",
                             call_counts,
                         )
-                        instruction = f"Test hatası düzeltmesi:\n{fix_plan}"
+                        instruction = f"Test hatası düzeltmesi:\n{fix_plan}{steer_note}"
                     else:
-                        instruction = f"Test başarısız oldu, şu hatayı düzelt:\n{test_out[-1500:]}"
+                        instruction = f"Test başarısız oldu, şu hatayı düzelt:\n{test_out[-1500:]}{steer_note}"
 
                 step["status"] = "done" if passed else "failed"
                 self.store.set_steps(task_id, steps_state)
@@ -355,12 +394,20 @@ class PipelineEngine:
                     await self._log(task_id, f"[engine] Adım {step['index']} geçemedi; zincir durduruldu.", on_log)
                     return "failed"
 
+            self.memory.remember(
+                project_key,
+                "completed-goal",
+                task["goal"][:120],
+                f"Tamamlanan adımlar: {', '.join(s['title'] for s in steps_state)}",
+            )
             self.store.update_status(task_id, "completed", current_stage="done")
-            await self._log(task_id, "[engine] Tüm adımlar tamamlandı ve testler geçti.", on_log)
+            await self._log(task_id, "[engine] Tüm adımlar tamamlandı, diff incelemesi ve testler geçti.", on_log)
             return "completed"
         except Exception as exc:
             self.store.update_status(task_id, "failed", current_stage="error")
             await self._log(task_id, f"[engine] HATA: {exc}", on_log)
             return "failed"
         finally:
+            if active_wt is not None:
+                cleanup_task_worktree(active_wt, keep_branch=True)
             self._cancelled.discard(task_id)
