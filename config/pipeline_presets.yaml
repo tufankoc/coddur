@@ -1,0 +1,177 @@
+# Coddur motor profilleri — ajan zincirine tek tıkla uygulanır.
+# Her profil yalnızca sağlayıcı/model alanlarını değiştirir; sistem promptları korunur.
+#
+# Sağlayıcılar:
+#   lmstudio : yerel RTX 5060 + LM Studio (internetsiz)
+#   nvidia   : NVIDIA NIM ücretsiz bulut API (https://integrate.api.nvidia.com/v1)
+#
+# fallback_* : birincil sağlayıcı çökerse / kota dolarsa otomatik düşülecek yedek.
+
+presets:
+  local_5060:
+    label: "Yerel 5060 (İnternetsiz)"
+    description: "Her şey RTX 5060'da. NVIDIA anahtarı yoksa bile çalışır; bulut yalnızca yedek."
+    target_host: windows_5060
+    stages:
+      researcher:
+        provider: lmstudio
+        model: "deepseek/deepseek-r1-0528-qwen3-8b"
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+      lead:
+        provider: lmstudio
+        model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3.5-lightning-30b-a3b"
+      coder:
+        provider: lmstudio
+        model: "qwen2.5-coder-14b-instruct"
+        editor_model: "qwen2.5-coder-14b-instruct"
+        fallback_provider: nvidia
+        fallback_model: "poolside/laguna-xs-2.1"
+      uncensored:
+        provider: lmstudio
+        model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+      tester:
+        provider: lmstudio
+        model: "qwen/qwen3-4b-2507"
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3.5-bolt-e4b"
+      fixer:
+        provider: lmstudio
+        model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3-ultra-550b-a55b"
+
+  nvidia_free:
+    label: "NVIDIA NIM (Ücretsiz Bulut)"
+    description: "VRAM kullanmadan tamamen bulutta: hızlı Nemotron + Poolside kodlayıcı. Yerel 5060 kapalıyken de çalışır."
+    target_host: local
+    stages:
+      researcher:
+        provider: nvidia
+        model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        max_tokens: 4096
+        fallback_provider: lmstudio
+        fallback_model: "deepseek/deepseek-r1-0528-qwen3-8b"
+      lead:
+        provider: nvidia
+        model: "nvidia/nemotron-3.5-lightning-30b-a3b"
+        disable_thinking: true
+        max_tokens: 4096
+        fallback_provider: lmstudio
+        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+      coder:
+        provider: nvidia
+        model: "poolside/laguna-xs-2.1"
+        editor_model: "poolside/laguna-xs-2.1"
+        max_tokens: 8192
+        coder_engine: direct
+        fallback_provider: lmstudio
+        fallback_model: "qwen2.5-coder-14b-instruct"
+      uncensored:
+        provider: nvidia
+        model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        max_tokens: 4096
+        fallback_provider: lmstudio
+        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+      tester:
+        provider: nvidia
+        model: "nvidia/nemotron-3.5-bolt-e4b"
+        max_tokens: 2048
+        fallback_provider: lmstudio
+        fallback_model: "qwen/qwen3-4b-2507"
+      fixer:
+        provider: nvidia
+        model: "nvidia/nemotron-3-ultra-550b-a55b"
+        max_tokens: 4096
+        fallback_provider: lmstudio
+        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+
+  hybrid_cloud_brain:
+    label: "Hibrit: Bulut Beyin + Yerel Eller"
+    description: "Planlama/araştırma NVIDIA'da, kod düzenleme 5060'da. En dengeli hız/kalite."
+    target_host: windows_5060
+    stages:
+      researcher:
+        provider: nvidia
+        model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        max_tokens: 4096
+        fallback_provider: lmstudio
+        fallback_model: "deepseek/deepseek-r1-0528-qwen3-8b"
+      lead:
+        provider: nvidia
+        model: "nvidia/nemotron-3.5-lightning-30b-a3b"
+        disable_thinking: true
+        max_tokens: 4096
+        fallback_provider: lmstudio
+        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+      coder:
+        provider: lmstudio
+        model: "qwen2.5-coder-14b-instruct"
+        editor_model: "qwen2.5-coder-14b-instruct"
+        fallback_provider: nvidia
+        fallback_model: "poolside/laguna-xs-2.1"
+      uncensored:
+        provider: nvidia
+        model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        max_tokens: 4096
+        fallback_provider: lmstudio
+        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+      tester:
+        provider: lmstudio
+        model: "qwen/qwen3-4b-2507"
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3.5-bolt-e4b"
+      fixer:
+        provider: nvidia
+        model: "nvidia/nemotron-3-ultra-550b-a55b"
+        max_tokens: 4096
+        fallback_provider: lmstudio
+        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+
+  nvidia_heavy:
+    label: "NVIDIA Ağır (Kimi K3.1 Pro)"
+    description: "En yüksek kalite: planlama ve araştırma Kimi K3.1 Pro'da. Yoğun saatlerde 503 alırsa otomatik Nemotron'a düşer."
+    target_host: local
+    stages:
+      researcher:
+        provider: nvidia
+        model: "moonshotai/kimi-k3.1-pro"
+        max_tokens: 8192
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+      lead:
+        provider: nvidia
+        model: "moonshotai/kimi-k3.1-pro"
+        max_tokens: 8192
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3.5-lightning-30b-a3b"
+      coder:
+        provider: nvidia
+        model: "poolside/laguna-xs-2.1"
+        editor_model: "poolside/laguna-xs-2.1"
+        max_tokens: 8192
+        coder_engine: direct
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3.5-lightning-30b-a3b"
+      uncensored:
+        provider: nvidia
+        model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        max_tokens: 4096
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3.5-lightning-30b-a3b"
+      tester:
+        provider: nvidia
+        model: "nvidia/nemotron-3.5-bolt-e4b"
+        max_tokens: 2048
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3.5-lightning-30b-a3b"
+      fixer:
+        provider: nvidia
+        model: "nvidia/nemotron-3-ultra-550b-a55b"
+        max_tokens: 4096
+        fallback_provider: nvidia
+        fallback_model: "nvidia/nemotron-3.5-lightning-30b-a3b"

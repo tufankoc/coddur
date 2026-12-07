@@ -4,6 +4,12 @@ let activeSocket = null;
 let currentPipeline = [];
 let projectsCache = [];
 let availableModels = [];
+let providerCatalog = { lmstudio: [], nvidia: [], openai_compatible: [] };
+let providerStatusCache = {};
+let presetsCache = [];
+let activePresetId = "";
+let editingProjectId = "";
+let lastLocalModelHash = "";
 let warRoomMessagesCache = [];
 let selectedAgentRole = "all";
 
@@ -48,6 +54,229 @@ function escapeHtml(str) {
     .replace(/>/g, "&gt;");
 }
 
+// --- Sağlayıcılar (LM Studio yerel + NVIDIA NIM ücretsiz bulut) ---
+const PROVIDER_LABELS = {
+  lmstudio: "LM Studio (Yerel)",
+  nvidia: "NVIDIA NIM (Bulut)",
+  openai_compatible: "Harici OpenAI API",
+};
+
+function modelOptionsFor(provider, selected) {
+  const list = providerCatalog[provider] || [];
+  const ids = new Set(list.map((m) => m.id));
+  if (selected) ids.add(selected);
+  return Array.from(ids)
+    .map((id) => {
+      const meta = list.find((m) => m.id === id);
+      const note = meta && meta.note ? ` — ${meta.note}` : "";
+      return `<option value="${escapeHtml(id)}" ${id === selected ? "selected" : ""}>${escapeHtml(id)}${escapeHtml(note)}</option>`;
+    })
+    .join("");
+}
+
+function updateCloudBadge() {
+  const badge = document.getElementById("nav-cloud-badge");
+  if (!badge) return;
+  const nv = providerStatusCache["nvidia"] || {};
+  const models = nv.models || [];
+  if (!nv.key_set) {
+    badge.textContent = "KEY YOK";
+    badge.className = "text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300";
+  } else if (nv.online) {
+    badge.textContent = `${models.length} model`;
+    badge.className = "text-[10px] font-mono px-1.5 py-0.5 rounded bg-lime-500/15 text-lime-300";
+  } else {
+    badge.textContent = "HATA";
+    badge.className = "text-[10px] font-mono px-1.5 py-0.5 rounded bg-red-500/15 text-red-300";
+  }
+}
+
+function providerCardHtml(p) {
+  const isLocal = p.kind === "local";
+  const statusText = p.online ? "ÇEVRİMİÇİ" : p.key_set ? "BAĞLANTI YOK" : "ANAHTAR YOK";
+  const statusCls = p.online
+    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+    : p.key_set
+    ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+    : "bg-zinc-800 text-zinc-400 border-white/10";
+  const models = p.models || [];
+  const rows = models
+    .map(
+      (m) => `
+      <tr class="border-t border-white/5">
+        <td class="px-3 py-2 font-mono text-[11px] text-zinc-200">${escapeHtml(m.id)}</td>
+        <td class="px-2 py-2 text-[11px] text-zinc-400">${escapeHtml(m.kind || "chat")}</td>
+        <td class="px-2 py-2 text-[11px] font-mono text-zinc-400">${m.context ? Math.round(m.context / 1024) + "k" : "—"}</td>
+        <td class="px-3 py-2 text-[11px] text-zinc-500">${escapeHtml(m.note || "")}</td>
+      </tr>`
+    )
+    .join("");
+
+  const keyForm = isLocal
+    ? `<p class="text-[11px] text-zinc-500">Anahtar config/profiles.yaml içinde tanımlı. Model yükleme/boşaltma için LM Studio sekmesini kullanın.</p>`
+    : `
+      <div class="space-y-2">
+        <label class="block text-[11px] text-zinc-400">API Anahtarı ${p.key_set ? `<span class="font-mono text-zinc-500">(${escapeHtml(p.key_hint)} • ${escapeHtml(p.key_source)})</span>` : ""}</label>
+        <div class="flex gap-2">
+          <input id="provider-key-${escapeHtml(p.name)}" type="password" autocomplete="off" placeholder="nvapi-..." class="flex-1 rounded-lg bg-zinc-950 border border-white/10 px-3 py-1.5 text-[11px] font-mono text-white focus:outline-none focus:border-lime-500" />
+          <button data-save-key="${escapeHtml(p.name)}" class="px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-lime-500 hover:bg-lime-400 text-zinc-950 transition">Kaydet & Test Et</button>
+          ${p.key_set ? `<button data-clear-key="${escapeHtml(p.name)}" class="px-2.5 py-1.5 rounded-lg text-[11px] bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 transition">Sil</button>` : ""}
+        </div>
+        ${p.error ? `<p class="text-[11px] text-amber-300">${escapeHtml(p.error)}</p>` : ""}
+      </div>`;
+
+  return `
+    <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4 space-y-3">
+      <div class="flex items-start justify-between gap-2">
+        <div>
+          <div class="flex items-center gap-2">
+            <h3 class="text-sm font-semibold text-white">${escapeHtml(p.label || p.name)}</h3>
+            ${p.free ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-lime-500/15 text-lime-300 border border-lime-500/30">ÜCRETSİZ</span>' : ""}
+          </div>
+          <p class="text-[11px] font-mono text-zinc-500 mt-0.5 truncate">${escapeHtml(p.base_url || "—")}</p>
+        </div>
+        <span class="shrink-0 text-[10px] font-mono px-2 py-0.5 rounded-full border ${statusCls}">${statusText}</span>
+      </div>
+      ${keyForm}
+      <div class="flex items-center justify-between text-[11px] text-zinc-400">
+        <span>${models.length} sohbet modeli</span>
+        <span class="font-mono">${p.max_rpm ? `limit ~${p.max_rpm} istek/dk` : "yerel • limitsiz"}</span>
+      </div>
+      <div class="max-h-72 overflow-y-auto rounded-xl border border-white/5">
+        <table class="w-full text-left">
+          <thead class="bg-zinc-950/60 text-zinc-500 uppercase text-[10px] sticky top-0">
+            <tr><th class="px-3 py-2">Model</th><th class="px-2 py-2">Tür</th><th class="px-2 py-2">Bağlam</th><th class="px-3 py-2">Not</th></tr>
+          </thead>
+          <tbody>${rows || '<tr><td colspan="4" class="px-3 py-5 text-center text-[11px] text-zinc-500">Model listesi yok.</td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+function renderProviders(providers) {
+  const host = document.getElementById("providers-grid");
+  if (!host) return;
+  host.innerHTML = providers.map(providerCardHtml).join("");
+  host.querySelectorAll("[data-save-key]").forEach((btn) =>
+    btn.addEventListener("click", () => saveProviderKey(btn.dataset.saveKey, btn))
+  );
+  host.querySelectorAll("[data-clear-key]").forEach((btn) =>
+    btn.addEventListener("click", () => clearProviderKey(btn.dataset.clearKey))
+  );
+}
+
+async function loadProviders(rerender = true) {
+  try {
+    const { providers } = await fetchJSON("/api/providers", {}, 30000);
+    providerStatusCache = {};
+    providerCatalog = { lmstudio: [], nvidia: [], openai_compatible: [] };
+    providers.forEach((p) => {
+      providerStatusCache[p.name] = p;
+      providerCatalog[p.name] = (p.models || []).map((m) => ({ ...m, id: m.id }));
+    });
+    // LM Studio canlı envanterinden gelen modelleri de kataloğa ekle
+    const local = new Set(providerCatalog.lmstudio.map((m) => m.id));
+    availableModels.forEach((id) => {
+      if (!local.has(id)) providerCatalog.lmstudio.push({ id, label: id, kind: "chat", context: 32768, note: "" });
+    });
+    renderProviders(providers);
+    updateCloudBadge();
+    if (rerender && currentPipeline.length) {
+      renderPipelineEditor(currentPipeline);
+      syncQuickModelSelectors();
+    }
+  } catch (e) {
+    console.error("providers err:", e);
+  }
+}
+
+async function saveProviderKey(name, btn) {
+  const input = document.getElementById(`provider-key-${name}`);
+  const key = (input && input.value.trim()) || "";
+  if (!key) return showToast("Önce API anahtarını girin.", "err");
+  btn.disabled = true;
+  btn.textContent = "Test ediliyor...";
+  try {
+    const res = await fetchJSON(`/api/providers/${name}/key`, { method: "PUT", body: JSON.stringify({ api_key: key }) }, 40000);
+    if (res.ok) showToast(`${name.toUpperCase()} bağlandı — ${res.status.models.length} model hazır.`, "ok");
+    else showToast(`Anahtar kaydedildi ancak bağlantı kurulamadı: ${res.status.error || "bilinmeyen hata"}`, "err");
+    if (input) input.value = "";
+    await loadProviders();
+  } catch (e) {
+    showToast("Anahtar kaydedilemedi: " + e.message, "err");
+    btn.disabled = false;
+    btn.textContent = "Kaydet & Test Et";
+  }
+}
+
+async function clearProviderKey(name) {
+  if (!confirm(`${name} API anahtarı silinsin mi?`)) return;
+  await fetchJSON(`/api/providers/${name}/key`, { method: "DELETE" });
+  showToast(`${name} anahtarı silindi.`, "info");
+  await loadProviders();
+}
+
+// --- Motor Profilleri (Yerel / NVIDIA / Hibrit) ---
+async function loadPresets() {
+  try {
+    const { presets } = await fetchJSON("/api/pipeline/presets");
+    presetsCache = presets;
+    const sel = document.getElementById("preset-select");
+    if (!sel) return;
+    sel.innerHTML = presets.map((p) => `<option value="${p.id}">${escapeHtml(p.label)}</option>`).join("");
+    if (!activePresetId && presets.length) activePresetId = presets[0].id;
+    sel.value = activePresetId;
+    sel.onchange = () => applyPreset(sel.value);
+    updatePresetDesc();
+  } catch (e) {
+    console.error("presets err:", e);
+  }
+}
+
+function updatePresetDesc() {
+  const el = document.getElementById("preset-desc");
+  const preset = presetsCache.find((p) => p.id === activePresetId);
+  if (!el || !preset) return;
+  const host = preset.target_host === "local" ? "bu makine" : "5060 PC";
+  el.textContent = `${preset.description} (çalıştırma: ${host})`;
+}
+
+function applyPreset(id) {
+  const preset = presetsCache.find((p) => p.id === id);
+  if (!preset) return;
+  activePresetId = id;
+  const byRole = {};
+  preset.stages.forEach((s) => (byRole[s.role] = s));
+  currentPipeline = currentPipeline.map((st) => {
+    const ps = byRole[st.role];
+    if (!ps) return st;
+    return {
+      ...st,
+      provider: ps.provider,
+      model: ps.model,
+      editor_model: ps.editor_model || null,
+      max_tokens: ps.max_tokens ?? null,
+      disable_thinking: Boolean(ps.disable_thinking),
+      coder_engine: ps.coder_engine || "auto",
+      fallback_provider: ps.fallback_provider || null,
+      fallback_model: ps.fallback_model || null,
+    };
+  });
+  renderPipelineEditor(currentPipeline);
+  syncQuickModelSelectors();
+  const hostSel = document.getElementById("target-host");
+  if (hostSel) hostSel.value = preset.target_host || "local";
+  updatePresetDesc();
+
+  const needsNvidia = currentPipeline.some((s) => s.enabled && s.provider === "nvidia");
+  const nv = providerStatusCache["nvidia"];
+  if (needsNvidia && nv && !nv.key_set) {
+    showToast("Bu profil NVIDIA anahtarı istiyor — 'Bulut Motorlar' sekmesinden anahtarı girin.", "err");
+  } else {
+    showToast(`Motor profili uygulandı: ${preset.label}`, "ok");
+  }
+}
+
 // --- Ana Görünüm Geçişleri ---
 document.querySelectorAll(".nav-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -61,6 +290,7 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
     document.querySelectorAll(".view-pane").forEach((p) => p.classList.add("hidden"));
     document.getElementById(`view-${view}`).classList.remove("hidden");
     if (view === "lmstudio") loadLMInventory();
+    if (view === "providers") loadProviders();
     if (view === "images") loadImageStatus();
   });
 });
@@ -81,7 +311,18 @@ document.querySelectorAll(".subtab-btn").forEach((btn) => {
 });
 
 // --- Modal & Sidebar Yönetimi ---
-function openProjModal() {
+function openProjModal(project = null) {
+  editingProjectId = project ? project.id : "";
+  document.getElementById("m-proj-repo").value = project?.repo_url || "";
+  document.getElementById("m-proj-name").value = project?.name || "";
+  document.getElementById("m-proj-desc").value = project?.description || "";
+  document.getElementById("m-proj-brief").value = project?.brief || "";
+  document.getElementById("m-proj-name").dataset.edited = project ? "1" : "";
+  document.getElementById("m-proj-autostart").checked = !project;
+  const title = document.querySelector("#proj-modal h3");
+  if (title) title.textContent = project ? "Projeyi Düzenle" : "Yeni Proje Oluştur";
+  const submitBtn = document.querySelector("#proj-form button[type=submit]");
+  if (submitBtn) submitBtn.textContent = project ? "Değişiklikleri Kaydet" : "Projeyi Ekle";
   document.getElementById("proj-modal").classList.remove("hidden");
   document.getElementById("m-proj-repo").focus();
 }
@@ -103,8 +344,13 @@ on("m-proj-repo", "input", (ev) => {
 on("m-proj-name", "input", (ev) => {
   ev.target.dataset.edited = ev.target.value.trim() ? "1" : "";
 });
-on("btn-open-proj-modal", "click", openProjModal);
-on("btn-open-proj-modal-top", "click", openProjModal);
+on("btn-open-proj-modal", "click", () => openProjModal());
+on("btn-open-proj-modal-top", "click", () => openProjModal());
+on("btn-edit-project", "click", () => {
+  const proj = projectsCache.find((p) => p.id === activeProjectId);
+  if (!proj) return showToast("Önce bir proje seçin.", "err");
+  openProjModal(proj);
+});
 on("btn-close-proj-modal", "click", closeProjModal);
 on("btn-cancel-proj-modal", "click", closeProjModal);
 on("proj-modal-backdrop", "click", closeProjModal);
@@ -115,17 +361,63 @@ on("proj-form", "submit", async (ev) => {
     repo_url: document.getElementById("m-proj-repo").value.trim(),
     name: document.getElementById("m-proj-name").value.trim(),
     description: document.getElementById("m-proj-desc").value.trim(),
+    brief: document.getElementById("m-proj-brief").value.trim(),
     test_cmd: "auto",
-    target_host: "windows_5060",
+    target_host: document.getElementById("target-host")?.value || "windows_5060",
     pipeline: readPipelineFromEditor(),
   };
-  const created = await fetchJSON("/api/projects", { method: "POST", body: JSON.stringify(payload) });
+  const autostart = document.getElementById("m-proj-autostart").checked;
+  const created = editingProjectId
+    ? await fetchJSON(`/api/projects/${editingProjectId}`, { method: "PUT", body: JSON.stringify(payload) })
+    : await fetchJSON("/api/projects", { method: "POST", body: JSON.stringify(payload) });
+  editingProjectId = "";
   document.getElementById("proj-form").reset();
   document.getElementById("m-proj-name").dataset.edited = "";
   closeProjModal();
   await loadProjects();
   selectProject(created.id);
+  if (autostart && payload.brief) {
+    await runActiveProject();
+  }
 });
+
+async function runActiveProject() {
+  const proj = projectsCache.find((p) => p.id === activeProjectId);
+  if (!proj) return showToast("Önce bir proje seçin.", "err");
+  const brief = (proj.brief || "").trim();
+  if (!brief) {
+    showToast("Proje gereklilikleri boş. Proje kartından 'Gereklilikler' alanını doldurun.", "err");
+    return;
+  }
+  const hostSel = document.getElementById("target-host");
+  try {
+    const res = await fetchJSON(
+      `/api/projects/${proj.id}/run`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          goal: brief,
+          target_host: hostSel ? hostSel.value : proj.target_host,
+          start_immediately: true,
+        }),
+      },
+      20000
+    );
+    const task = res.task && res.task.id ? res.task : res.task?.task;
+    if (task && task.id) {
+      showToast(`Proje zinciri başlatıldı (${task.id}). Ajanlar gereklilikler bitene kadar çalışacak.`, "ok");
+      await loadTasks();
+      watchTask(task.id);
+      document.querySelector('[data-view="warroom"]')?.click();
+    } else {
+      showToast("Proje görevi oluşturuldu ancak kimlik dönmedi.", "err");
+    }
+  } catch (e) {
+    showToast(`Proje başlatılamadı: ${e.message}`, "err");
+  }
+}
+
+on("btn-run-project", "click", runActiveProject);
 
 // --- Sağlık, Windows 5060 & LM Studio Canlı Envanter ---
 async function loadHealth() {
@@ -162,6 +454,10 @@ async function loadLMInventory() {
   try {
     const inv = await fetchJSON("/api/lmstudio/inventory");
     availableModels = (inv.models || []).map((m) => m.id);
+    const localCatalog = new Set((providerCatalog.lmstudio || []).map((m) => m.id));
+    availableModels.forEach((id) => {
+      if (!localCatalog.has(id)) providerCatalog.lmstudio.push({ id, label: id, kind: "chat", context: 32768, note: "" });
+    });
 
     const badge = document.getElementById("nav-lms-badge");
     badge.textContent = inv.online ? `${inv.loaded_count}/${inv.models.length}` : "OFF";
@@ -255,8 +551,11 @@ async function loadLMInventory() {
       );
     }
 
-    // Pipeline editor ve ana ekran hızlı model dropdown'larını güncel listeyle tazele
-    if (currentPipeline.length) {
+    // Pipeline editor ve ana ekran hızlı model dropdown'larını yalnızca model listesi
+    // gerçekten değiştiğinde tazele (8 sn'lik yoklama kullanıcı düzenlemesini silmesin).
+    const modelHash = availableModels.join("|");
+    if (currentPipeline.length && modelHash !== lastLocalModelHash) {
+      lastLocalModelHash = modelHash;
       renderPipelineEditor(currentPipeline);
       syncQuickModelSelectors();
     }
@@ -265,22 +564,30 @@ async function loadLMInventory() {
   }
 }
 
-// --- Ajan Zinciri Düzenleyici (Canlı Model Dropdown + Sistem Promptu) ---
+// --- Ajan Zinciri Düzenleyici (Sağlayıcı + Canlı Model Dropdown + Sistem Promptu) ---
 function renderPipelineEditor(stages) {
   currentPipeline = stages;
   const host = document.getElementById("pipeline-editor");
+  if (!host) return;
   host.innerHTML = "";
   stages.forEach((st, idx) => {
-    const modelSet = new Set(availableModels);
-    if (st.model) modelSet.add(st.model);
-    const optionsHtml = Array.from(modelSet)
-      .map((m) => `<option value="${escapeHtml(m)}" ${m === st.model ? "selected" : ""}>${escapeHtml(m)}</option>`)
+    const provider = st.provider || "lmstudio";
+    const optionsHtml = modelOptionsFor(provider, st.model);
+    const providerOptions = Object.keys(PROVIDER_LABELS)
+      .map((key) => `<option value="${key}" ${key === provider ? "selected" : ""}>${escapeHtml(PROVIDER_LABELS[key])}</option>`)
       .join("");
 
     const tierBadge =
       st.budget_tier === "expensive_escalation"
         ? '<span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">Yüksek Maliyet • Kilitlenme</span>'
-        : '<span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">Yerel Ücretsiz</span>';
+        : provider === "nvidia"
+        ? '<span class="text-[10px] px-2 py-0.5 rounded-full bg-lime-500/10 text-lime-300 border border-lime-500/20">Bulut • Ücretsiz Katman</span>'
+        : '<span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">Yerel • Ücretsiz</span>';
+
+    const fallbackNote =
+      st.fallback_provider && st.fallback_model
+        ? `<p class="text-[10px] font-mono text-zinc-500">Yedek: ${escapeHtml(st.fallback_provider)} / ${escapeHtml(st.fallback_model)}</p>`
+        : "";
 
     const card = document.createElement("div");
     card.className = "rounded-2xl bg-zinc-900/80 border border-white/10 p-4 space-y-3";
@@ -294,24 +601,61 @@ function renderPipelineEditor(stages) {
         ${tierBadge}
       </div>
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div>
+          <label class="block text-[11px] text-zinc-400 mb-1">Sağlayıcı</label>
+          <select data-p-provider="${idx}" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500">
+            ${providerOptions}
+          </select>
+        </div>
         <div class="sm:col-span-2">
-          <label class="block text-[11px] text-zinc-400 mb-1">LM Studio Modeli</label>
+          <label class="block text-[11px] text-zinc-400 mb-1">Model</label>
           <select data-p-model="${idx}" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500">
             <option value="">— Model seçin —</option>
             ${optionsHtml}
           </select>
         </div>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
         <div>
           <label class="block text-[11px] text-zinc-400 mb-1">Max Çağrı / Tur</label>
           <input type="number" min="1" max="50" data-p-max="${idx}" value="${st.max_calls_per_run || 5}" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white" />
         </div>
+        <div>
+          <label class="block text-[11px] text-zinc-400 mb-1">Düzenleme Motoru</label>
+          <select data-p-engine="${idx}" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500">
+            <option value="auto" ${(st.coder_engine || "auto") === "auto" ? "selected" : ""}>Otomatik (bulut=API, yerel=Aider)</option>
+            <option value="direct" ${st.coder_engine === "direct" ? "selected" : ""}>Doğrudan API (Aider'sız)</option>
+            <option value="aider" ${st.coder_engine === "aider" ? "selected" : ""}>Aider (yalnızca Aider)</option>
+          </select>
+        </div>
+        <div>
+          <label class="flex items-center gap-2 px-3 py-2 rounded-xl bg-zinc-950 border border-white/10 text-[11px] text-zinc-300 cursor-pointer">
+            <input type="checkbox" data-p-nothink="${idx}" ${st.disable_thinking ? "checked" : ""} class="rounded bg-zinc-800 border-white/20 text-lime-500" />
+            Hızlı mod (akıl yürütmeyi kapat)
+          </label>
+        </div>
       </div>
+      ${fallbackNote}
       <div>
         <label class="block text-[11px] text-zinc-400 mb-1">Sistem Promptu (boş bırakılırsa varsayılan çalışır)</label>
         <textarea rows="3" data-p-prompt="${idx}" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500">${escapeHtml(st.system_prompt || "")}</textarea>
       </div>
     `;
     host.appendChild(card);
+
+    const providerSel = card.querySelector(`[data-p-provider="${idx}"]`);
+    const modelSel = card.querySelector(`[data-p-model="${idx}"]`);
+    providerSel.addEventListener("change", () => {
+      const nextProvider = providerSel.value;
+      st.provider = nextProvider;
+      const ids = (providerCatalog[nextProvider] || []).map((m) => m.id);
+      if (!ids.includes(st.model) && ids.length) st.model = ids[0];
+      modelSel.innerHTML = `<option value="">— Model seçin —</option>` + modelOptionsFor(nextProvider, st.model);
+      if (st.model) modelSel.value = st.model;
+    });
+    modelSel.addEventListener("change", () => {
+      st.model = modelSel.value;
+    });
   });
 }
 
@@ -319,11 +663,17 @@ function readPipelineFromEditor() {
   return currentPipeline.map((st, idx) => {
     const enEl = document.querySelector(`[data-p-en="${idx}"]`);
     if (!enEl) return st;
+    const provEl = document.querySelector(`[data-p-provider="${idx}"]`);
+    const nothinkEl = document.querySelector(`[data-p-nothink="${idx}"]`);
+    const engineEl = document.querySelector(`[data-p-engine="${idx}"]`);
     return {
       ...st,
       enabled: enEl.checked,
+      provider: provEl ? provEl.value : st.provider,
       model: document.querySelector(`[data-p-model="${idx}"]`).value.trim(),
       max_calls_per_run: parseInt(document.querySelector(`[data-p-max="${idx}"]`).value, 10) || st.max_calls_per_run,
+      disable_thinking: nothinkEl ? nothinkEl.checked : Boolean(st.disable_thinking),
+      coder_engine: engineEl ? engineEl.value : st.coder_engine || "auto",
       system_prompt: document.querySelector(`[data-p-prompt="${idx}"]`).value,
     };
   });
@@ -343,7 +693,8 @@ function selectProject(projectId) {
   } else {
     repoEl.classList.add("hidden");
   }
-  document.getElementById("active-proj-desc").textContent = proj.description || proj.workspace;
+  document.getElementById("active-proj-desc").textContent =
+    (proj.brief || "").split("\n")[0] || proj.description || proj.workspace;
   document.getElementById("test-cmd").value = proj.test_cmd || "auto";
   if (proj.pipeline && proj.pipeline.length) renderPipelineEditor(proj.pipeline);
   renderProjectsList();
@@ -385,17 +736,43 @@ function syncQuickModelSelectors() {
     const sel = document.getElementById(`quick-model-${role}`);
     if (!sel) return;
     const stage = currentPipeline.find((s) => s.role === role);
-    const modelSet = new Set(availableModels);
-    if (stage && stage.model) modelSet.add(stage.model);
-    sel.innerHTML = Array.from(modelSet)
-      .map((m) => `<option value="${escapeHtml(m)}" ${stage && m === stage.model ? "selected" : ""}>${escapeHtml(m)}</option>`)
+    const groups = Object.keys(PROVIDER_LABELS)
+      .filter((p) => (providerCatalog[p] || []).length)
+      .map((p) => {
+        const opts = providerCatalog[p]
+          .map(
+            (m) =>
+              `<option value="${p}::${escapeHtml(m.id)}" ${
+                stage && stage.provider === p && stage.model === m.id ? "selected" : ""
+              }>${escapeHtml(m.id)}</option>`
+          )
+          .join("");
+        return `<optgroup label="${escapeHtml(PROVIDER_LABELS[p])}">${opts}</optgroup>`;
+      })
       .join("");
-    sel.onchange = () => {
-      if (stage) {
-        stage.model = sel.value;
-        if (role === "coder") stage.editor_model = sel.value;
-        renderPipelineEditor(currentPipeline);
+    sel.innerHTML = groups || '<option value="">— model yok —</option>';
+
+    // Mevcut seçim listede yoksa (ör. eski profil modeli) görünür kalsın
+    if (stage && stage.model) {
+      const value = `${stage.provider || "lmstudio"}::${stage.model}`;
+      if (!sel.querySelector(`option[value="${CSS.escape(value)}"]`)) {
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.textContent = stage.model;
+        sel.appendChild(opt);
       }
+      sel.value = value;
+    }
+
+    sel.onchange = () => {
+      const [prov, ...rest] = sel.value.split("::");
+      const model = rest.join("::");
+      if (!stage || !model) return;
+      stage.provider = prov;
+      stage.model = model;
+      if (role === "coder") stage.editor_model = model;
+      renderPipelineEditor(currentPipeline);
+      syncQuickModelSelectors();
     };
   });
 }
@@ -637,13 +1014,18 @@ async function watchTask(taskId) {
 }
 
 async function submitTask(startImmediately) {
-  const goal = document.getElementById("goal").value.trim();
-  if (!goal) {
-    showToast("Önce bir hedef yazın.", "err");
-    return;
-  }
   const mode = document.getElementById("task-mode").value || "pipeline";
   const proj = projectsCache.find((p) => p.id === activeProjectId);
+  let goal = document.getElementById("goal").value.trim();
+  // Hedef boşsa proje gereklilikleri (brief) doğrudan görev hedefi olur.
+  if (!goal && proj && mode !== "research") goal = (proj.brief || "").trim();
+  if (!goal) {
+    showToast(
+      proj ? "Hedef boş. Proje gerekliliklerini doldurun veya bir hedef yazın." : "Önce bir hedef yazın.",
+      "err"
+    );
+    return;
+  }
   if (!proj && mode !== "research") {
     showToast("Yazılım görevi için önce bir proje seçin veya '+ Yeni Proje' ile ekleyin.", "err");
     openProjModal();
@@ -654,7 +1036,7 @@ async function submitTask(startImmediately) {
     project_id: proj ? proj.id : "",
     repo_url: proj ? proj.repo_url : "",
     test_cmd: document.getElementById("test-cmd").value.trim() || "auto",
-    target_host: "windows_5060",
+    target_host: document.getElementById("target-host")?.value || "windows_5060",
     mode,
     pipeline: readPipelineFromEditor(),
     start_immediately: startImmediately,
@@ -794,6 +1176,11 @@ async function loadImageStatus() {
 }
 
 on("btn-refresh-img", "click", loadImageStatus);
+on("btn-refresh-providers", "click", async () => {
+  showToast("Sağlayıcılar test ediliyor...", "info");
+  await loadProviders();
+  showToast("Sağlayıcı durumları güncellendi.", "ok");
+});
 on("btn-gen-img", "click", async () => {
   const prompt = document.getElementById("img-prompt").value.trim();
   if (!prompt) return;
@@ -833,6 +1220,8 @@ async function init() {
     loadWindowsStatus(),
     loadLMInventory(),
     loadImageStatus(),
+    loadProviders(),
+    loadPresets(),
   ]);
   if (currentPipeline.length) {
     renderPipelineEditor(currentPipeline);
@@ -840,7 +1229,12 @@ async function init() {
   }
   setInterval(() => {
     if (document.visibilityState === "visible") {
-      Promise.allSettled([loadTasks(), loadLMInventory(), activeTaskId ? loadWarRoomMessages() : Promise.resolve()]);
+      Promise.allSettled([
+        loadTasks(),
+        loadLMInventory(),
+        loadProviders(false),
+        activeTaskId ? loadWarRoomMessages() : Promise.resolve(),
+      ]);
     }
   }, 8000);
 }

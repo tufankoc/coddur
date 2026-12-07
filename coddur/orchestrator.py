@@ -8,6 +8,7 @@ from typing import Awaitable, Callable, Dict, List, Optional
 
 from coddur.config import CoddurConfig, DEFAULT_METADATA_PATH, ModelProfile
 from coddur.lmstudio import LMStudioBridge
+from coddur.providers import ProviderError, resolve_provider
 from coddur.store import TaskStore
 
 LogCallback = Callable[[str], Awaitable[None]]
@@ -23,6 +24,7 @@ def build_aider_command(
     test_cmd: str = "",
     metadata_file: Path | None = None,
     aider_bin: str = "aider",
+    api_base: str | None = None,
 ) -> List[str]:
     """Verilen hedef ve model profili için tam Aider CLI komutunu üretir."""
     meta_path = metadata_file or DEFAULT_METADATA_PATH
@@ -36,6 +38,11 @@ def build_aider_command(
         "--model-metadata-file",
         str(meta_path),
     ]
+
+    # litellm `OPENAI_API_BASE` ortam değişkenini tek başına dikkate almıyor;
+    # OpenAI uyumlu bulut uç noktaları için açıkça geçilmesi gerekir.
+    if api_base:
+        cmd.extend(["--openai-api-base", api_base.rstrip("/")])
 
     if profile.architect_mode:
         cmd.extend(
@@ -60,11 +67,21 @@ def build_aider_command(
     return cmd
 
 
-def build_aider_env(config: CoddurConfig) -> Dict[str, str]:
-    """LM Studio OpenAI-uyumlu yerel endpoint için ortam değişkenleri."""
+def build_aider_env(
+    config: CoddurConfig,
+    base_url: str | None = None,
+    api_key: str | None = None,
+) -> Dict[str, str]:
+    """Aider için OpenAI-uyumlu endpoint ortam değişkenleri.
+
+    `base_url` / `api_key` verilmezse LM Studio (yerel 5060) kullanılır; bulut
+    sağlayıcıları (NVIDIA NIM vb.) için açıkça geçilir.
+    """
     env = os.environ.copy()
-    env["OPENAI_API_BASE"] = config.lmstudio.base_url
-    env["OPENAI_API_KEY"] = config.lmstudio.api_key
+    env["OPENAI_API_BASE"] = (base_url or config.lmstudio.base_url).rstrip("/")
+    # Yeni OpenAI SDK / litellm sürümleri OPENAI_BASE_URL adını kullanıyor.
+    env["OPENAI_BASE_URL"] = env["OPENAI_API_BASE"]
+    env["OPENAI_API_KEY"] = api_key or config.lmstudio.api_key
     env["AIDER_ANALYTICS"] = "false"
     return env
 
@@ -120,6 +137,16 @@ class CoddurOrchestrator:
         workspace = Path(task["workspace"]).expanduser().resolve()
         workspace.mkdir(parents=True, exist_ok=True)
 
+        try:
+            provider = resolve_provider(self.config, profile.provider)
+        except ProviderError as exc:
+            msg = f"HATA: {exc}"
+            self.store.append_log(task_id, msg)
+            self.store.update_status(task_id, "failed")
+            if on_log:
+                await on_log(msg)
+            return 1
+
         # Çalışma dizini git reposu değilse güvenlik kemeri (rollback) için başlat
         if not (workspace / ".git").exists():
             init_proc = await asyncio.create_subprocess_exec(
@@ -127,7 +154,7 @@ class CoddurOrchestrator:
             )
             await init_proc.wait()
 
-        if self.config.lmstudio.auto_vram_swap:
+        if provider.is_local and self.config.lmstudio.auto_vram_swap:
             ok, swap_msg = self.lmstudio.ensure_model_loaded(
                 profile.architect_model, auto_swap=True
             )
@@ -143,11 +170,12 @@ class CoddurOrchestrator:
             profile=profile,
             test_cmd=task["test_cmd"],
             aider_bin=aider_bin,
+            api_base=provider.base_url,
         )
-        env = build_aider_env(self.config)
+        env = build_aider_env(self.config, base_url=provider.base_url, api_key=provider.api_key)
 
         self.store.update_status(task_id, "running")
-        start_msg = f"Başlatıldı [{task['profile']}]: {' '.join(cmd[:-1])} <goal>"
+        start_msg = f"Başlatıldı [{task['profile']} • {provider.label}]: {' '.join(cmd[:-1])} <goal>"
         self.store.append_log(task_id, start_msg)
         if on_log:
             await on_log(start_msg)

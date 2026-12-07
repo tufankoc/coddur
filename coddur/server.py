@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -21,8 +22,18 @@ from coddur.config import (
 from coddur.engine import PipelineEngine
 from coddur.image_gen import GENERATED_DIR, generate_image, get_image_status
 from coddur.orchestrator import CoddurOrchestrator, build_external_advisor_packet
-from coddur.pipeline import load_default_pipeline, merge_pipeline_with_defaults
+from coddur.pipeline import (
+    apply_preset,
+    load_default_pipeline,
+    load_presets,
+    merge_pipeline_with_defaults,
+)
 from coddur.project_map import refresh_project_map
+from coddur.providers import (
+    delete_provider_secret,
+    provider_status,
+    write_provider_secret,
+)
 from coddur.remote import WindowsNodeController
 from coddur.store import TaskStore
 from coddur.updater import get_version_info, sync_from_github
@@ -34,12 +45,30 @@ class CreateProjectRequest(BaseModel):
     repo_url: str = ""
     name: str = ""
     description: str = ""
+    brief: str = ""
     branch: str = "main"
     workspace: Optional[str] = None
     test_cmd: str = "auto"
     target_host: str = "windows_5060"  # "local" | "windows_5060"
     max_fix_cycles: int = 4
     pipeline: Optional[List[Dict[str, Any]]] = None
+
+
+class UpdateProjectRequest(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    brief: Optional[str] = None
+    repo_url: Optional[str] = None
+    branch: Optional[str] = None
+    test_cmd: Optional[str] = None
+    target_host: Optional[str] = None
+    max_fix_cycles: Optional[int] = None
+
+
+class RunProjectRequest(BaseModel):
+    goal: str = ""
+    target_host: Optional[str] = None
+    start_immediately: bool = True
 
 
 class LMModelActionRequest(BaseModel):
@@ -64,6 +93,10 @@ class UpdatePipelineRequest(BaseModel):
     pipeline: List[Dict[str, Any]]
 
 
+class ProviderKeyRequest(BaseModel):
+    api_key: str = Field(..., min_length=8)
+
+
 class CreateTaskRequest(BaseModel):
     goal: str = Field(..., min_length=3)
     project_id: str = ""
@@ -85,7 +118,7 @@ def create_app() -> FastAPI:
     windows_node = WindowsNodeController()
     ws_clients: Dict[str, Set[WebSocket]] = {}
 
-    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.2.0")
+    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.3.0")
     app.state.config = config
     app.state.store = store
     app.state.orchestrator = orchestrator
@@ -133,6 +166,17 @@ def create_app() -> FastAPI:
 
         asyncio.create_task(_run_and_drain_queue(task))
 
+    provider_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+
+    def cached_provider(name: str, ttl: float = 30.0) -> Dict[str, Any]:
+        now = time.monotonic()
+        hit = provider_cache.get(name)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+        status = provider_status(config, name)
+        provider_cache[name] = (now, status)
+        return status
+
     @app.get("/")
     async def index() -> FileResponse:
         return FileResponse(WEB_DIR / "index.html")
@@ -144,6 +188,17 @@ def create_app() -> FastAPI:
     @app.get("/api/health")
     async def health() -> dict:
         lm_status = orchestrator.lmstudio.check_status()
+        provider_summary: Dict[str, Dict[str, Any]] = {}
+        for name in ("lmstudio", "nvidia"):
+            st = await asyncio.to_thread(cached_provider, name)
+            provider_summary[name] = {
+                "label": st.get("label"),
+                "key_set": st.get("key_set", False),
+                "online": st.get("online", False),
+                "models_count": len(st.get("models") or []),
+                "free": st.get("free", True),
+                "error": st.get("error"),
+            }
         return {
             "ok": True,
             "version": get_version_info(),
@@ -156,7 +211,65 @@ def create_app() -> FastAPI:
                 "models": lm_status.models,
                 "lms_cli_available": lm_status.lms_cli_available,
             },
+            "providers": provider_summary,
         }
+
+    # --- OpenAI uyumlu sağlayıcılar (NVIDIA NIM ücretsiz bulut) ---
+    @app.get("/api/providers")
+    async def list_providers() -> dict:
+        names = list(dict.fromkeys([*config.providers.keys(), "lmstudio", "nvidia"]))
+        statuses = await asyncio.gather(*(asyncio.to_thread(cached_provider, n) for n in names))
+        return {"providers": list(statuses)}
+
+    @app.get("/api/providers/{name}")
+    async def get_provider(name: str) -> dict:
+        return await asyncio.to_thread(cached_provider, name)
+
+    @app.put("/api/providers/{name}/key")
+    async def save_provider_key(name: str, req: ProviderKeyRequest) -> dict:
+        if name == "lmstudio":
+            raise HTTPException(status_code=400, detail="LM Studio anahtarı config/profiles.yaml üzerinden yönetilir.")
+        key = req.api_key.strip()
+        if name == "nvidia" and not key.startswith("nvapi-"):
+            raise HTTPException(status_code=400, detail="NVIDIA anahtarı 'nvapi-' ile başlamalı.")
+        write_provider_secret(name, key)
+        provider_cache.pop(name, None)
+        st = await asyncio.to_thread(provider_status, config, name)
+        provider_cache[name] = (time.monotonic(), st)
+        return {"ok": bool(st.get("online")), "status": st}
+
+    @app.delete("/api/providers/{name}/key")
+    async def remove_provider_key(name: str) -> dict:
+        removed = delete_provider_secret(name)
+        provider_cache.pop(name, None)
+        return {"removed": removed}
+
+    @app.post("/api/providers/{name}/test")
+    async def test_provider(name: str) -> dict:
+        provider_cache.pop(name, None)
+        st = await asyncio.to_thread(provider_status, config, name)
+        provider_cache[name] = (time.monotonic(), st)
+        return st
+
+    @app.get("/api/pipeline/presets")
+    async def pipeline_presets() -> dict:
+        defaults = load_default_pipeline()
+        items: List[Dict[str, Any]] = []
+        for preset in load_presets():
+            try:
+                stages = apply_preset(defaults, preset["id"])
+            except KeyError:
+                continue
+            items.append(
+                {
+                    "id": preset["id"],
+                    "label": preset["label"],
+                    "description": preset["description"],
+                    "target_host": preset["target_host"],
+                    "stages": [s.model_dump() for s in stages],
+                }
+            )
+        return {"presets": items}
 
     @app.post("/api/system/update")
     async def system_update() -> dict:
@@ -320,6 +433,7 @@ def create_app() -> FastAPI:
         return store.create_project(
             name=inferred_name,
             description=req.description,
+            brief=req.brief,
             repo_url=req.repo_url.strip(),
             branch=req.branch,
             workspace=workspace,
@@ -328,6 +442,14 @@ def create_app() -> FastAPI:
             max_fix_cycles=req.max_fix_cycles,
             pipeline=merged,
         )
+
+    @app.put("/api/projects/{project_id}")
+    async def update_project(project_id: str, req: UpdateProjectRequest) -> dict:
+        proj = store.get_project(project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Proje bulunamadı")
+        store.update_project(project_id, **req.model_dump(exclude_none=True))
+        return store.get_project(project_id) or {}
 
     @app.get("/api/projects/{project_id}/map")
     async def get_project_map(project_id: str) -> dict:
@@ -418,6 +540,30 @@ def create_app() -> FastAPI:
             if not running_now:
                 _launch_local_task(task)
         return task
+
+    @app.post("/api/projects/{project_id}/run")
+    async def run_project(project_id: str, req: RunProjectRequest) -> dict:
+        proj = store.get_project(project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Proje bulunamadı")
+        goal = (req.goal or proj.get("brief") or proj.get("description") or "").strip()
+        if not goal:
+            raise HTTPException(
+                status_code=400,
+                detail="Proje gereklilikleri (brief) boş. Önce proje açıklaması/gerekliliklerini girin.",
+            )
+        task_req = CreateTaskRequest(
+            goal=goal,
+            project_id=project_id,
+            repo_url=proj.get("repo_url", ""),
+            test_cmd=proj.get("test_cmd") or "auto",
+            mode="pipeline",
+            target_host=req.target_host or proj.get("target_host") or "local",
+            pipeline=proj.get("pipeline") or None,
+            start_immediately=req.start_immediately,
+        )
+        created = await create_task(task_req)
+        return {"project_id": project_id, "goal": goal, "task": created}
 
     @app.get("/api/tasks/{task_id}")
     async def get_task(task_id: str) -> dict:

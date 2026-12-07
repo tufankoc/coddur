@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -20,6 +20,22 @@ class LMStudioSettings(BaseModel):
     auto_vram_swap: bool = False
 
 
+class ProviderSettings(BaseModel):
+    """OpenAI uyumlu bir model sağlayıcısı (yerel LM Studio, NVIDIA NIM, ...)."""
+
+    label: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    api_key_env: str | None = None
+    kind: Literal["local", "cloud"] = "cloud"
+    free: bool = True
+    default_model: str = ""
+    max_rpm: int = 40
+    context_window: int = 32768
+    max_output_tokens: int = 8192
+    fallback: str | None = None
+
+
 class ModelProfile(BaseModel):
     label: str
     description: str = ""
@@ -28,11 +44,13 @@ class ModelProfile(BaseModel):
     editor_model: str
     weak_model: str
     max_iterations: int = 5
+    provider: str = "lmstudio"
 
 
 class CoddurConfig(BaseModel):
     default_profile: str = "hybrid_27b_14b"
     lmstudio: LMStudioSettings = Field(default_factory=LMStudioSettings)
+    providers: Dict[str, ProviderSettings] = Field(default_factory=dict)
     profiles: Dict[str, ModelProfile] = Field(default_factory=dict)
 
     def get_profile(self, name: str | None = None) -> ModelProfile:

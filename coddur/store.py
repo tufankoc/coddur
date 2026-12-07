@@ -37,6 +37,7 @@ class TaskStore:
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     description TEXT DEFAULT '',
+                    brief TEXT DEFAULT '',
                     repo_url TEXT DEFAULT '',
                     branch TEXT DEFAULT 'main',
                     workspace TEXT NOT NULL,
@@ -90,6 +91,8 @@ class TaskStore:
             pcols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
             if "description" not in pcols:
                 conn.execute("ALTER TABLE projects ADD COLUMN description TEXT DEFAULT ''")
+            if "brief" not in pcols:
+                conn.execute("ALTER TABLE projects ADD COLUMN brief TEXT DEFAULT ''")
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
             for col, ddl in [
                 ("project_id", "TEXT DEFAULT ''"),
@@ -105,6 +108,7 @@ class TaskStore:
         name: str,
         workspace: str,
         description: str = "",
+        brief: str = "",
         repo_url: str = "",
         branch: str = "main",
         test_cmd: str = "pytest -q",
@@ -118,13 +122,14 @@ class TaskStore:
             conn.execute(
                 """
                 INSERT INTO projects
-                    (id, name, description, repo_url, branch, workspace, test_cmd, target_host, max_fix_cycles, pipeline, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, name, description, brief, repo_url, branch, workspace, test_cmd, target_host, max_fix_cycles, pipeline, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     proj_id,
                     name,
                     description,
+                    brief,
                     repo_url,
                     branch,
                     workspace,
@@ -148,6 +153,18 @@ class TaskStore:
             rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
         return [self._project_row_to_dict(r) for r in rows]
 
+    def update_project(self, project_id: str, **fields: Any) -> None:
+        allowed = {"name", "description", "brief", "repo_url", "branch", "workspace", "test_cmd", "target_host", "max_fix_cycles"}
+        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if not updates:
+            return
+        sets = ", ".join(f"{k} = ?" for k in updates)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE projects SET {sets}, updated_at = ? WHERE id = ?",
+                (*updates.values(), _utc_now(), project_id),
+            )
+
     def update_project_pipeline(self, project_id: str, pipeline: List[Dict[str, Any]]) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -161,6 +178,7 @@ class TaskStore:
             "id": row["id"],
             "name": row["name"],
             "description": row["description"] if "description" in row.keys() else "",
+            "brief": row["brief"] if "brief" in row.keys() else "",
             "repo_url": row["repo_url"],
             "branch": row["branch"],
             "workspace": row["workspace"],

@@ -1,4 +1,4 @@
-# Coddur Model Profilleri (RTX 5060 8 GB VRAM + LM Studio)
+# Coddur Model Profilleri (RTX 5060 8 GB VRAM + LM Studio + NVIDIA NIM ücretsiz bulut)
 
 default_profile: hybrid_27b_14b
 
@@ -9,11 +9,39 @@ lmstudio:
   # otomatik unload/load varsayılan olarak kapalıdır; gerektiğinde açılabilir.
   auto_vram_swap: false
 
+# OpenAI uyumlu sağlayıcılar. API anahtarları YAML'a yazılmaz:
+#   - NVIDIA_API_KEY ortam değişkeni veya
+#   - arayüzdeki "Bulut Motorlar" ekranından kaydedilen data/secrets.json (0600)
+providers:
+  lmstudio:
+    label: "LM Studio (Yerel 5060)"
+    base_url: "http://127.0.0.1:1234/v1"
+    api_key: "lm-studio"
+    kind: local
+    free: true
+    default_model: "qwen2.5-coder-14b-instruct"
+    max_rpm: 0
+    context_window: 32768
+    fallback: nvidia
+
+  nvidia:
+    label: "NVIDIA NIM (Ücretsiz Bulut)"
+    base_url: "https://integrate.api.nvidia.com/v1"
+    api_key_env: "NVIDIA_API_KEY"
+    kind: cloud
+    free: true
+    default_model: "nvidia/nemotron-3.5-lightning-30b-a3b"
+    max_rpm: 40
+    context_window: 131072
+    max_output_tokens: 8192
+    fallback: lmstudio
+
 profiles:
   hybrid_27b_14b:
     label: "Ağır Beyin (27B) + Hızlı Eller (14B)"
     description: "Ana düşünce ve mimari için Qwen3.8-27B, kodlama için Qwen2.5-Coder-14B, özet/yardımcı için Qwen3-4B."
     architect_mode: true
+    provider: lmstudio
     architect_model: "qwen3.8-27b-heretic-abliterated-uncensored"
     editor_model: "qwen2.5-coder-14b-instruct"
     weak_model: "qwen/qwen3-4b-2507"
@@ -23,6 +51,7 @@ profiles:
     label: "Ağır Beyin (27B MTP) + Kodlayıcı (14B)"
     description: "Alternatif 27B MTP düşünce modeli + Qwen2.5-Coder-14B."
     architect_mode: true
+    provider: lmstudio
     architect_model: "qwen3.8-27b-uncensored-hauhaucs-aggressive-mtp"
     editor_model: "qwen2.5-coder-14b-instruct"
     weak_model: "qwen/qwen3-4b-2507"
@@ -32,6 +61,7 @@ profiles:
     label: "Tam 8 GB VRAM Hızlı Mod (R1-8B + Coder-3B)"
     description: "RAM offload olmadan %100 GPU hızında seri planla-kodla-test döngüsü."
     architect_mode: true
+    provider: lmstudio
     architect_model: "deepseek/deepseek-r1-0528-qwen3-8b"
     editor_model: "qwen2.5-coder-3b-instruct@q8_0"
     weak_model: "qwen/qwen3-4b-2507"
@@ -41,6 +71,7 @@ profiles:
     label: "Gemma 4 12B Mimar + Coder 14B"
     description: "Gemma-4-12B-QAT ile mimari/eleştiri, Qwen2.5-Coder-14B ile uygulama."
     architect_mode: true
+    provider: lmstudio
     architect_model: "google/gemma-4-12b-qat"
     editor_model: "qwen2.5-coder-14b-instruct"
     weak_model: "qwen/qwen3-4b-2507"
@@ -50,7 +81,39 @@ profiles:
     label: "Tekil Kodlayıcı (Qwen2.5-Coder-14B)"
     description: "Model swap yapmadan tek kodlayıcı ile hızlı iterasyon."
     architect_mode: false
+    provider: lmstudio
     architect_model: "qwen2.5-coder-14b-instruct"
     editor_model: "qwen2.5-coder-14b-instruct"
     weak_model: "qwen/qwen3-4b-2507"
+    max_iterations: 6
+
+  # --- NVIDIA NIM (ücretsiz bulut, VRAM gerektirmez) ---
+  nvidia_coder:
+    label: "NVIDIA: Nemotron Beyin + Poolside Kod"
+    description: "Mimari için Nemotron 3.5 Lightning, düzenleme için Poolside Laguna. 8 GB VRAM tamamen boş kalır."
+    architect_mode: true
+    provider: nvidia
+    architect_model: "nvidia/nemotron-3.5-lightning-30b-a3b"
+    editor_model: "poolside/laguna-xs-2.1"
+    weak_model: "nvidia/nemotron-3.5-bolt-e4b"
+    max_iterations: 6
+
+  nvidia_single:
+    label: "NVIDIA Tekil: Poolside Laguna XS"
+    description: "Tek model, hızlı bulut iterasyonu; mimar/editoryal ayrım yok."
+    architect_mode: false
+    provider: nvidia
+    architect_model: "poolside/laguna-xs-2.1"
+    editor_model: "poolside/laguna-xs-2.1"
+    weak_model: "nvidia/nemotron-3.5-bolt-e4b"
+    max_iterations: 8
+
+  nvidia_heavy:
+    label: "NVIDIA Ağır: Kimi K3.1 Pro + Poolside"
+    description: "En yüksek kalite planlama (Kimi K3.1 Pro) + hızlı kod düzenleme. Yoğun saatlerde yavaşlayabilir."
+    architect_mode: true
+    provider: nvidia
+    architect_model: "moonshotai/kimi-k3.1-pro"
+    editor_model: "poolside/laguna-xs-2.1"
+    weak_model: "nvidia/nemotron-3.5-bolt-e4b"
     max_iterations: 6

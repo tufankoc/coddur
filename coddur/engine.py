@@ -7,17 +7,17 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Awaitable, Callable, Dict, List, Optional
-
-import httpx
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from coddur.config import CoddurConfig, DEFAULT_DATA_DIR, ModelProfile
+from coddur.direct_coder import NoFileBlocks, collect_workspace_files, direct_edit
 from coddur.guards import RepetitionGuard, review_workspace_diff
 from coddur.lmstudio import LMStudioBridge
 from coddur.memory import SageMemory
 from coddur.orchestrator import build_aider_command, build_aider_env
 from coddur.pipeline import AgentStage, merge_pipeline_with_defaults
 from coddur.project_map import refresh_project_map
+from coddur.providers import ProviderError, chat_completion, resolve_provider
 from coddur.refusal import detect_refusal
 from coddur.safety import check_command_safety
 from coddur.store import TaskStore
@@ -127,8 +127,8 @@ def group_todos_by_model(
     Aynı modelin yapacağı tüm TODO'lar peş peşe tek bir batch'te toplanır;
     böylece 8 GB VRAM'de sürekli model doldur-boşalt yapılmaz.
     """
-    buckets: Dict[tuple[str, str], List[Dict[str, object]]] = {}
-    order: List[tuple[str, str]] = []
+    buckets: Dict[tuple[str, str, str], List[Dict[str, object]]] = {}
+    order: List[tuple[str, str, str]] = []
     for item in todos:
         role = str(item.get("assigned_to") or "coder").lower()
         if role not in by_role or role in ("lead", "tester"):
@@ -136,12 +136,15 @@ def group_todos_by_model(
         stage = by_role.get(role) or by_role.get("coder")
         if not stage:
             continue
-        key = (stage.role, stage.editor_model or stage.model)
+        key = (stage.role, stage.provider, stage.editor_model or stage.model)
         if key not in buckets:
             buckets[key] = []
             order.append(key)
         buckets[key].append(item)
-    return [(role, model_id, buckets[(role, model_id)]) for role, model_id in order]
+    return [
+        (role, model_id, buckets[(role, provider, model_id)])
+        for role, provider, model_id in order
+    ]
 
 
 class PipelineEngine:
@@ -184,6 +187,24 @@ class PipelineEngine:
         if on_log:
             await on_log(msg)
 
+    @staticmethod
+    def _fallback_stage(stage: AgentStage) -> Optional[AgentStage]:
+        """Aşamanın tanımlı yedek sağlayıcısını (varsa) döndürür; döngüyü engeller."""
+        if not stage.fallback_provider or not stage.fallback_model:
+            return None
+        if stage.fallback_provider == stage.provider and stage.fallback_model == stage.model:
+            return None
+        return stage.model_copy(
+            update={
+                "provider": stage.fallback_provider,
+                "model": stage.fallback_model,
+                "editor_model": stage.fallback_model if stage.role == "coder" else stage.editor_model,
+                "label": f"{stage.label} (yedek)",
+                "fallback_provider": None,
+                "fallback_model": None,
+            }
+        )
+
     async def _call_chat_stage(
         self,
         stage: AgentStage,
@@ -201,40 +222,90 @@ class PipelineEngine:
                 f"{stage.label} için çağrı bütçesi doldu ({used}/{stage.max_calls_per_run})."
             )
 
-        if stage.provider == "lmstudio":
-            base_url = (stage.api_base or self.config.lmstudio.base_url).rstrip("/")
-            api_key = self.config.lmstudio.api_key
-            if self.config.lmstudio.auto_vram_swap:
-                ok, msg = self.lmstudio.ensure_model_loaded(stage.model, auto_swap=True)
-                if not ok:
-                    raise RuntimeError(msg)
-        else:
-            base_url = (stage.api_base or os.environ.get("CODDUR_ADVISOR_API_BASE") or "").rstrip("/")
-            api_key = os.environ.get(stage.api_key_env or "CODDUR_ADVISOR_API_KEY", "")
-            if not base_url or not api_key or not stage.model:
-                raise RuntimeError("Harici danışman API ayarları (api_base / api_key / model) eksik.")
+        if stage.provider == "lmstudio" and self.config.lmstudio.auto_vram_swap:
+            ok, msg = self.lmstudio.ensure_model_loaded(stage.model, auto_swap=True)
+            if not ok:
+                raise RuntimeError(msg)
+
+        try:
+            provider = resolve_provider(
+                self.config,
+                stage.provider,
+                api_base=stage.api_base,
+                api_key_env=stage.api_key_env,
+            )
+        except ProviderError as exc:
+            fallback = self._fallback_stage(stage)
+            if fallback is None:
+                raise RuntimeError(str(exc)) from exc
+            await self._log(
+                task_id,
+                f"[provider-fallback] {stage.label}: {exc} -> yedek {fallback.provider}/{fallback.model}",
+                on_log,
+            )
+            return await self._call_chat_stage(
+                fallback,
+                user_prompt,
+                call_counts,
+                task_id=task_id,
+                project_id=project_id,
+                uncensored_fallback=uncensored_fallback,
+                on_log=on_log,
+            )
 
         sys_prompt = stage.system_prompt or f"Sen {stage.label} ajanısın."
-        payload = {
-            "model": stage.model,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.2,
-        }
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        extra_body = {"chat_template_kwargs": {"thinking": False}} if stage.disable_thinking else None
+
         t0 = time.monotonic()
-        async with httpx.AsyncClient(timeout=900.0) as client:
-            resp = await client.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json=payload,
+        try:
+            reply = await chat_completion(
+                provider,
+                model=stage.model,
+                messages=messages,
+                temperature=0.2,
+                max_tokens=stage.max_tokens,
+                extra_body=extra_body,
             )
-            resp.raise_for_status()
-            data = resp.json()
+        except ProviderError as exc:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            if task_id:
+                self.store.record_agent_message(
+                    task_id=task_id,
+                    project_id=project_id,
+                    role=stage.role,
+                    label=stage.label,
+                    model=stage.model,
+                    prompt=user_prompt,
+                    response=str(exc),
+                    status="error",
+                    duration_ms=elapsed_ms,
+                    note=f"Sağlayıcı hatası ({provider.label})",
+                )
+            fallback = self._fallback_stage(stage)
+            if fallback is None:
+                raise
+            await self._log(
+                task_id,
+                f"[provider-fallback] {stage.label} ({provider.label}/{stage.model}) başarısız: "
+                f"{exc} -> yedek {fallback.provider}/{fallback.model}",
+                on_log,
+            )
+            return await self._call_chat_stage(
+                fallback,
+                user_prompt,
+                call_counts,
+                task_id=task_id,
+                project_id=project_id,
+                uncensored_fallback=uncensored_fallback,
+                on_log=on_log,
+            )
+
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         call_counts[stage.role] = used + 1
-        reply = data["choices"][0]["message"]["content"]
 
         refusal = detect_refusal(reply)
         if refusal.refused and uncensored_fallback and stage.role != uncensored_fallback.role:
@@ -353,12 +424,66 @@ class PipelineEngine:
         instruction: str,
         test_cmd: str,
         on_log: Optional[LogCallback],
+        *,
+        allow_fallback: bool = True,
     ) -> int:
+        try:
+            provider = resolve_provider(
+                self.config,
+                coder.provider,
+                api_base=coder.api_base,
+                api_key_env=coder.api_key_env,
+            )
+        except ProviderError as exc:
+            fallback = self._fallback_stage(coder) if allow_fallback else None
+            if fallback is None:
+                raise RuntimeError(str(exc)) from exc
+            await self._log(
+                task_id,
+                f"[provider-fallback] {coder.label}: {exc} -> yedek {fallback.provider}/{fallback.model}",
+                on_log,
+            )
+            return await self._run_coder_step(
+                task_id, workspace, fallback, instruction, test_cmd, on_log, allow_fallback=False
+            )
+
+        engine_mode = (coder.coder_engine or "auto").lower()
         aider_bin = shutil.which("aider")
+        use_direct = engine_mode == "direct" or (
+            engine_mode == "auto" and (provider.kind != "local" or not aider_bin)
+        )
+
+        if use_direct:
+            try:
+                return await self._run_direct_coder_step(
+                    task_id, workspace, coder, instruction, provider, on_log
+                )
+            except NoFileBlocks as exc:
+                # Model kod değişikliği gerekmediğini söyledi ya da formatı tutturamadı.
+                # Sağlayıcı hatası değildir; zinciri düşürmeden yalnızca uyar ve devam et.
+                await self._log(
+                    task_id,
+                    f"[coder:direct] Değişiklik üretilmedi ({exc}); TODO yine de tamamlandı sayılıyor, test aşaması doğrulayacak.",
+                    on_log,
+                )
+                return 0
+            except ProviderError as exc:
+                fallback = self._fallback_stage(coder) if allow_fallback else None
+                if fallback is None:
+                    raise RuntimeError(str(exc)) from exc
+                await self._log(
+                    task_id,
+                    f"[coder-fallback] {coder.label}: {exc} -> yedek {fallback.provider}/{fallback.model}",
+                    on_log,
+                )
+                return await self._run_coder_step(
+                    task_id, workspace, fallback, instruction, test_cmd, on_log, allow_fallback=False
+                )
+
         if not aider_bin:
             raise RuntimeError("`aider` bulunamadı. Kurmak için: uv tool install --python 3.12 aider-chat")
 
-        if self.config.lmstudio.auto_vram_swap:
+        if provider.is_local and self.config.lmstudio.auto_vram_swap:
             self.lmstudio.ensure_model_loaded(coder.model, auto_swap=True)
 
         temp_profile = ModelProfile(
@@ -367,6 +492,7 @@ class PipelineEngine:
             architect_model=coder.model,
             editor_model=coder.editor_model or coder.model,
             weak_model=coder.weak_model or "qwen/qwen3-4b-2507",
+            provider=coder.provider,
         )
         full_msg = f"{coder.system_prompt.strip()}\n\nGÖREV:\n{instruction}".strip()
         cmd = build_aider_command(
@@ -374,8 +500,9 @@ class PipelineEngine:
             profile=temp_profile,
             test_cmd=test_cmd,
             aider_bin=aider_bin,
+            api_base=provider.base_url,
         )
-        env = build_aider_env(self.config)
+        env = build_aider_env(self.config, base_url=provider.base_url, api_key=provider.api_key)
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -413,6 +540,128 @@ class PipelineEngine:
         finally:
             self._running_procs.pop(task_id, None)
 
+    async def _run_direct_coder_step(
+        self,
+        task_id: str,
+        workspace: Path,
+        coder: AgentStage,
+        instruction: str,
+        provider,
+        on_log: Optional[LogCallback],
+    ) -> int:
+        """Aider olmadan sağlayıcının sohbet uç noktasına doğrudan dosya yazdırır."""
+        await self._log(
+            task_id,
+            f"[coder:direct] {provider.label} / {coder.model} — dosyalar doğrudan API ile düzenleniyor...",
+            on_log,
+        )
+        t0 = time.monotonic()
+        reply, written = await direct_edit(
+            provider,
+            coder.model,
+            workspace,
+            instruction,
+            system_prompt=coder.system_prompt,
+            max_tokens=coder.max_tokens,
+            disable_thinking=coder.disable_thinking,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        for rel in written:
+            await self._log(task_id, f"[coder:direct] yazıldı → {rel}", on_log)
+
+        task_obj = self.store.get_task(task_id)
+        proj_id = (task_obj or {}).get("project_id", "")
+        self.store.record_agent_message(
+            task_id=task_id,
+            project_id=proj_id,
+            role=coder.role,
+            label=coder.label,
+            model=coder.model,
+            prompt=instruction,
+            response=reply[-6000:],
+            status="ok",
+            duration_ms=elapsed_ms,
+        )
+        return 0
+
+    async def _project_acceptance(
+        self,
+        lead_stage: Optional[AgentStage],
+        brief: str,
+        run_dir: Path,
+        test_out: str,
+        completed_titles: List[str],
+        call_counts: Dict[str, int],
+        task_id: str,
+        project_id: str,
+        uncensored_fallback: Optional[AgentStage],
+        on_log: Optional[LogCallback],
+    ) -> Tuple[bool, str]:
+        """Proje gereklilikleri gerçekten karşılandı mı? Baş Komutan hakem olarak yanıtlar."""
+        if not brief.strip() or lead_stage is None:
+            return True, ""
+
+        diff_stat = ""
+        try:
+            diff_stat = subprocess.run(
+                ["git", "-C", str(run_dir), "diff", "--stat", "HEAD"],
+                capture_output=True, text=True, timeout=20,
+            ).stdout[-2000:]
+        except Exception:
+            pass
+
+        files = [str(p.relative_to(run_dir)) for p in collect_workspace_files(run_dir)][:120]
+        done = "\n".join(f"- [DONE] {t}" for t in completed_titles[-20:]) or "(none)"
+
+        reviewer = lead_stage.model_copy(
+            update={
+                "role": "acceptance",
+                "label": "Kabul Hakemi (Proje Gereklilikleri)",
+                "max_calls_per_run": 10,
+                "system_prompt": (
+                    "You are a strict but fair software acceptance reviewer. You verify whether a delivered "
+                    "workspace satisfies the project requirements. Base your decision only on the evidence given."
+                ),
+            }
+        )
+        prompt = (
+            "PROJECT REQUIREMENTS (all must be satisfied):\n"
+            f"{brief[:6000]}\n\n"
+            "DELIVERED WORK (completed TODOs):\n"
+            f"{done}\n\n"
+            "TEST RESULT (tail):\n"
+            f"{test_out[-2500:]}\n\n"
+            "CHANGED FILES (git diff --stat):\n"
+            f"{diff_stat or '(no git diff)'}\n\n"
+            "WORKSPACE FILES:\n"
+            f"{chr(10).join(files)}\n\n"
+            "Decide whether the requirements are fully met. Reply with EXACTLY one of:\n"
+            "ACCEPTED\n"
+            "GAPS: <short bullet list of concrete missing or incorrect items>"
+        )
+        try:
+            reply = await self._call_chat_stage(
+                reviewer,
+                prompt,
+                call_counts,
+                task_id=task_id,
+                project_id=project_id,
+                uncensored_fallback=uncensored_fallback,
+                on_log=on_log,
+            )
+        except Exception as exc:
+            await self._log(task_id, f"[acceptance] Hakem çağrısı başarısız ({exc}); test sonucu yeterli sayıldı.", on_log)
+            return True, ""
+
+        upper = reply.upper()
+        negative = any(
+            key in upper
+            for key in ("GAPS", "GAP:", "MISSING", "NOT SATISFIED", "INCOMPLETE", "EKSİK", "EKSIK", "YETERSİZ")
+        )
+        if negative:
+            return False, reply
+        return True, reply
+
     async def _translate_goal_to_english(
         self,
         goal: str,
@@ -431,12 +680,15 @@ class PipelineEngine:
         if not looks_turkish:
             return goal
 
+        base_stage = by_role.get("tester") or by_role.get("researcher") or by_role.get("coder")
         translator_stage = AgentStage(
             role="translator",
             label="Çevirmen (TR → EN)",
             enabled=True,
-            provider="lmstudio",
-            model=(by_role.get("tester") or by_role.get("researcher") or by_role.get("coder")).model,
+            provider=base_stage.provider if base_stage else "lmstudio",
+            model=base_stage.model if base_stage else "qwen/qwen3-4b-2507",
+            fallback_provider=base_stage.fallback_provider if base_stage else None,
+            fallback_model=base_stage.fallback_model if base_stage else None,
             max_calls_per_run=3,
             system_prompt=(
                 "You are a precise technical translator. Translate the user's Turkish software or research goal "
@@ -473,6 +725,17 @@ class PipelineEngine:
             raise ValueError(f"Görev bulunamadı: {task_id}")
 
         project = self.store.get_project(task["project_id"]) if task.get("project_id") else None
+        project_brief = (
+            (project.get("brief") if project else "")
+            or task.get("metadata", {}).get("brief", "")
+            or ""
+        ).strip()
+        requirements_block = (
+            "\n\nPROJECT REQUIREMENTS (the final deliverable must satisfy ALL of these):\n"
+            f"{project_brief[:6000]}\n"
+            if project_brief
+            else ""
+        )
         raw_pipeline = (project["pipeline"] if project else None) or task.get("metadata", {}).get("pipeline")
         stages = merge_pipeline_with_defaults(raw_pipeline)
         by_role = {s.role: s for s in stages if s.enabled}
@@ -619,7 +882,7 @@ class PipelineEngine:
                 await self._log(task_id, f"[researcher] Analyzing repo ({by_role['researcher'].model})...", on_log)
                 research_notes = await self._call_chat_stage(
                     by_role["researcher"],
-                    f"Main Goal:\n{working_goal}\n\nRepository Snapshot:\n{snapshot}",
+                    f"Main Goal:\n{working_goal}{requirements_block}\n\nRepository Snapshot:\n{snapshot}",
                     call_counts,
                     task_id=task_id,
                     project_id=proj_id,
@@ -662,11 +925,12 @@ class PipelineEngine:
                     )
                     lead_prompt = (
                         f"Cycle: {cycle}/{max_cycles}\n"
-                        f"Main Goal:\n{working_goal}\n\n"
+                        f"Main Goal:\n{working_goal}{requirements_block}\n\n"
                         f"Completed TODOs so far:\n{done_summary}\n\n"
                         f"Current State / Latest Report:\n{last_report[:3200]}\n\n"
                         "Assign concrete TODO items for this cycle with tailored prompts using: "
                         "`1. [coder] Short title | PROMPT: Exact instructions`. "
+                        "Cover every unmet requirement above; do not repeat completed work. "
                         "If everything is complete and tests pass, reply ONLY: ALL_DONE."
                     )
                     plan_text = await self._call_chat_stage(
@@ -679,9 +943,14 @@ class PipelineEngine:
                         on_log=on_log,
                     )
                     if "ALL_DONE" in plan_text.upper() and cycle > 1 and consecutive_failures == 0:
-                        await self._log(task_id, f"[tur {cycle}] Commander confirmed ALL_DONE.", on_log)
-                        break
-                    todos = parse_commander_todos(plan_text, working_goal)
+                        await self._log(
+                            task_id,
+                            f"[tur {cycle}] Commander confirmed ALL_DONE — yeni TODO yok, testler ve kabul hakemi doğrulayacak.",
+                            on_log,
+                        )
+                        todos = []
+                    else:
+                        todos = parse_commander_todos(plan_text, working_goal)
 
                 start_idx = len(master_todos) + 1
                 cycle_steps: List[Dict[str, object]] = [
@@ -724,6 +993,7 @@ class PipelineEngine:
                             f"Cycle {cycle} — Main Goal: {working_goal}\n"
                             f"TODO #{step['index']}: {step['title']}\n"
                             + (f"\nCommander's Tailored Prompt:\n{tailored}" if tailored else "")
+                            + requirements_block
                         )
                         if role_name == "coder":
                             await self._run_coder_step(task_id, run_dir, stage_obj, instruction, "", on_log)
@@ -761,16 +1031,54 @@ class PipelineEngine:
                 await self._log(task_id, f"[tur {cycle} • tester] Toplu Test Sonucu: {'PASS' if ok else 'FAIL'}", on_log)
 
                 if ok:
-                    consecutive_failures = 0
-                    self.memory.remember(
-                        project_key,
-                        "completed-goal",
-                        task["goal"][:120],
-                        f"Tur {cycle} sonunda testler geçti. Tamamlanan: {', '.join(all_completed_titles[-10:])}",
+                    accepted = True
+                    review = ""
+                    if project_brief:
+                        self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:acceptance")
+                        accepted, review = await self._project_acceptance(
+                            by_role.get("lead"),
+                            project_brief,
+                            run_dir,
+                            test_out,
+                            all_completed_titles,
+                            call_counts,
+                            task_id,
+                            proj_id,
+                            uncensored_stage,
+                            on_log,
+                        )
+                        if accepted:
+                            await self._log(task_id, "[acceptance] Proje gereklilikleri karşılandı: ACCEPTED.", on_log)
+                        else:
+                            await self._log(
+                                task_id,
+                                f"[acceptance] Gereklilikler henüz tamamlanmadı; zincir devam ediyor:\n{review[:900]}",
+                                on_log,
+                            )
+                    if accepted:
+                        consecutive_failures = 0
+                        self.memory.remember(
+                            project_key,
+                            "completed-goal",
+                            task["goal"][:120],
+                            f"Tur {cycle} sonunda testler geçti. Tamamlanan: {', '.join(all_completed_titles[-10:])}",
+                        )
+                        self.store.update_status(task_id, "completed", current_stage="done")
+                        await self._log(task_id, f"[engine] Tur {cycle} sonunda tüm testler geçti ve diff temiz.", on_log)
+                        return "completed"
+
+                    # Testler geçti ama proje gereklilikleri eksik: bir sonraki turda düzelt.
+                    consecutive_failures += 1
+                    last_report = (
+                        "ACCEPTANCE REVIEW — the following requirements are still missing or incorrect:\n"
+                        f"{review[:4000]}\n\nLatest test output:\n{test_out[:1200]}"
                     )
-                    self.store.update_status(task_id, "completed", current_stage="done")
-                    await self._log(task_id, f"[engine] Tur {cycle} sonunda tüm testler geçti ve diff temiz.", on_log)
-                    return "completed"
+                    loop_res = loop_guard.observe("acceptance-gap", review)
+                    if loop_res.action == "cut":
+                        await self._log(task_id, f"[loop-guard] Kabul döngüsü kesildi: {loop_res.reason}", on_log)
+                        self.store.update_status(task_id, "failed", current_stage="acceptance-loop-cut")
+                        return "failed"
+                    continue
 
                 consecutive_failures += 1
                 loop_res = loop_guard.observe(f"cycle-test", test_out)
