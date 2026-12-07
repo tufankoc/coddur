@@ -224,7 +224,7 @@ class PipelineEngine:
             "temperature": 0.2,
         }
         t0 = time.monotonic()
-        async with httpx.AsyncClient(timeout=240.0) as client:
+        async with httpx.AsyncClient(timeout=900.0) as client:
             resp = await client.post(
                 f"{base_url}/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}"},
@@ -664,7 +664,7 @@ class PipelineEngine:
                         f"Cycle: {cycle}/{max_cycles}\n"
                         f"Main Goal:\n{working_goal}\n\n"
                         f"Completed TODOs so far:\n{done_summary}\n\n"
-                        f"Current State / Latest Report:\n{last_report}\n\n"
+                        f"Current State / Latest Report:\n{last_report[:3200]}\n\n"
                         "Assign concrete TODO items for this cycle with tailored prompts using: "
                         "`1. [coder] Short title | PROMPT: Exact instructions`. "
                         "If everything is complete and tests pass, reply ONLY: ALL_DONE."
@@ -818,7 +818,7 @@ class PipelineEngine:
             return "failed"
         except Exception as exc:
             self.store.update_status(task_id, "failed", current_stage="error")
-            await self._log(task_id, f"[engine] HATA: {exc}", on_log)
+            await self._log(task_id, f"[engine] HATA ({type(exc).__name__}): {exc}", on_log)
             return "failed"
         finally:
             if active_wt is not None:
