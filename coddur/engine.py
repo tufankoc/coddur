@@ -17,6 +17,7 @@ from coddur.lmstudio import LMStudioBridge
 from coddur.memory import SageMemory
 from coddur.orchestrator import build_aider_command, build_aider_env
 from coddur.pipeline import AgentStage, merge_pipeline_with_defaults
+from coddur.project_map import refresh_project_map
 from coddur.refusal import detect_refusal
 from coddur.safety import check_command_safety
 from coddur.store import TaskStore
@@ -585,8 +586,16 @@ class PipelineEngine:
                     await self._log(task_id, f"[worktree] İzole dal açıldı: {active_wt.branch} ({run_dir})", on_log)
 
             project_key = task.get("project_id") or repo_url or workspace.name
-            sage_block = self.memory.format_recall_block(project_key, task["goal"], limit=5)
-            snapshot = _collect_repo_snapshot(run_dir)
+            sage_block = self.memory.format_recall_block(project_key, working_goal, limit=5)
+            project_map_md = refresh_project_map(
+                run_dir,
+                project_name=(project["name"] if project else workspace.name),
+                repo_url=repo_url,
+                description=(project.get("description", "") if project else ""),
+                branch=branch,
+            )
+            await self._log(task_id, "[project-map] `.coddur/PROJECT_MAP.md` güncellendi (kütüphane, yapı & asset haritası).", on_log)
+            snapshot = f"{project_map_md}\n\n{_collect_repo_snapshot(run_dir)}"
             if sage_block:
                 snapshot = f"{sage_block}\n\n{snapshot}"
                 await self._log(task_id, "[sage] Önceki oturumlardan ilgili proje hafızası yüklendi.", on_log)
@@ -708,7 +717,14 @@ class PipelineEngine:
                         all_completed_titles.append(str(step["title"]))
                         self.store.set_steps(task_id, steps_state)
 
-                # Faz C: En Son Toplu Test + Diff İnceleme + Raporlama
+                # Faz C: Haritayı Güncelle + En Son Toplu Test + Diff İnceleme + Raporlama
+                project_map_md = refresh_project_map(
+                    run_dir,
+                    project_name=(project["name"] if project else workspace.name),
+                    repo_url=repo_url,
+                    description=(project.get("description", "") if project else ""),
+                    branch=branch,
+                )
                 self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:tester")
                 ok, test_out = await self._run_shell_test(task_id, run_dir, test_cmd)
                 findings = review_workspace_diff(run_dir)

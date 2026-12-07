@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 import httpx
@@ -21,6 +22,7 @@ from coddur.engine import PipelineEngine
 from coddur.image_gen import GENERATED_DIR, generate_image, get_image_status
 from coddur.orchestrator import CoddurOrchestrator, build_external_advisor_packet
 from coddur.pipeline import load_default_pipeline, merge_pipeline_with_defaults
+from coddur.project_map import refresh_project_map
 from coddur.remote import WindowsNodeController
 from coddur.store import TaskStore
 from coddur.updater import get_version_info, sync_from_github
@@ -326,6 +328,23 @@ def create_app() -> FastAPI:
             max_fix_cycles=req.max_fix_cycles,
             pipeline=merged,
         )
+
+    @app.get("/api/projects/{project_id}/map")
+    async def get_project_map(project_id: str) -> dict:
+        proj = store.get_project(project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Proje bulunamadı")
+        ws = Path(proj["workspace"]).expanduser().resolve()
+        ws.mkdir(parents=True, exist_ok=True)
+        md = await asyncio.to_thread(
+            refresh_project_map,
+            ws,
+            project_name=proj["name"],
+            repo_url=proj["repo_url"],
+            description=proj.get("description", ""),
+            branch=proj.get("branch", "main"),
+        )
+        return {"project_id": project_id, "path": str(ws / ".coddur" / "PROJECT_MAP.md"), "markdown": md}
 
     @app.put("/api/projects/{project_id}/pipeline")
     async def update_project_pipeline(project_id: str, req: UpdatePipelineRequest) -> dict:

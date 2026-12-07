@@ -318,4 +318,29 @@ def test_image_gen_commands_normal_and_uncensored(tmp_path: Path) -> None:
     assert "20" in cmd_jugg
 
 
+def test_project_map_captures_deps_dirs_and_assets(tmp_path: Path) -> None:
+    from coddur.project_map import refresh_project_map
+
+    (tmp_path / "assets" / "images").mkdir(parents=True)
+    (tmp_path / "assets" / "images" / "hero.png").write_bytes(b"png")
+    (tmp_path / "index.html").write_text(
+        '<script src="https://cdn.tailwindcss.com"></script>', encoding="utf-8"
+    )
+    (tmp_path / "package.json").write_text(
+        '{"dependencies": {"react": "^19.0.0"}}', encoding="utf-8"
+    )
+
+    md = refresh_project_map(
+        tmp_path,
+        project_name="Kişisel Site",
+        repo_url="https://github.com/tufankoc/webex",
+        description="Tailwind portföy",
+    )
+    assert (tmp_path / ".coddur" / "PROJECT_MAP.md").exists()
+    assert "npm:react@^19.0.0" in md
+    assert "cdn:https://cdn.tailwindcss.com" in md
+    assert "assets/images/hero.png" in md
+    assert "index.html" in md
+
+
 
