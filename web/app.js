@@ -696,6 +696,8 @@ function selectProject(projectId) {
   document.getElementById("active-proj-desc").textContent =
     (proj.brief || "").split("\n")[0] || proj.description || proj.workspace;
   document.getElementById("test-cmd").value = proj.test_cmd || "auto";
+  const hostSel = document.getElementById("target-host");
+  if (hostSel && proj.target_host) hostSel.value = proj.target_host;
   if (proj.pipeline && proj.pipeline.length) renderPipelineEditor(proj.pipeline);
   renderProjectsList();
   loadWarRoomMessages();
