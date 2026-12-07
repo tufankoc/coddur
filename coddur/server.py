@@ -19,6 +19,7 @@ from coddur.config import (
 )
 from coddur.orchestrator import CoddurOrchestrator, build_external_advisor_packet
 from coddur.store import TaskStore
+from coddur.updater import get_version_info, sync_from_github
 
 WEB_DIR = ROOT_DIR / "web"
 
@@ -68,6 +69,7 @@ def create_app() -> FastAPI:
         lm_status = orchestrator.lmstudio.check_status()
         return {
             "ok": True,
+            "version": get_version_info(),
             "aider_bin": orchestrator.is_aider_installed(),
             "default_profile": config.default_profile,
             "lmstudio": {
@@ -76,6 +78,17 @@ def create_app() -> FastAPI:
                 "models_count": len(lm_status.models),
                 "lms_cli_available": lm_status.lms_cli_available,
             },
+        }
+
+    @app.post("/api/system/update")
+    async def system_update() -> dict:
+        res = sync_from_github(sync_deps=True)
+        return {
+            "updated": res.updated,
+            "offline": res.offline,
+            "old_commit": res.old_commit,
+            "new_commit": res.new_commit,
+            "message": res.message,
         }
 
     @app.get("/api/profiles")

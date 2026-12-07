@@ -66,3 +66,42 @@ def test_external_advisor_packet() -> None:
     pkt = build_external_advisor_packet("Hedef X", ["hata 1", "hata 2"], "/tmp/ws")
     assert "Hedef X" in pkt
     assert "hata 2" in pkt
+
+
+def test_updater_syncs_and_falls_back_offline(tmp_path: Path) -> None:
+    import subprocess
+    from coddur.updater import sync_from_github
+
+    remote = tmp_path / "remote.git"
+    work_a = tmp_path / "work_a"
+    work_b = tmp_path / "work_b"
+
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(remote), str(work_a)], check=True, capture_output=True)
+    for key, val in [("user.email", "test@local"), ("user.name", "Test")]:
+        subprocess.run(["git", "-C", str(work_a), "config", key, val], check=True)
+    (work_a / "a.txt").write_text("v1", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work_a), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(work_a), "commit", "-m", "v1"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work_a), "branch", "-M", "main"], check=True)
+    subprocess.run(["git", "-C", str(work_a), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+    subprocess.run(["git", "clone", "-b", "main", str(remote), str(work_b)], check=True, capture_output=True)
+
+    # work_a yeni commit push eder
+    (work_a / "a.txt").write_text("v2", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work_a), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(work_a), "commit", "-m", "v2"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work_a), "push", "origin", "main"], check=True, capture_output=True)
+
+    # work_b günceli çeker
+    res = sync_from_github(repo_dir=work_b, branch="main", sync_deps=False)
+    assert res.updated is True
+    assert res.offline is False
+    assert (work_b / "a.txt").read_text(encoding="utf-8") == "v2"
+
+    # Remote erişilemezse (internetsiz simülasyon) hata fırlatmadan yerel sürümle devam eder
+    res_off = sync_from_github(repo_dir=work_b, remote="olmayan_remote", branch="main")
+    assert res_off.offline is True
+    assert res_off.updated is False
+
