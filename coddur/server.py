@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from pathlib import Path
-from typing import Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -17,18 +16,41 @@ from coddur.config import (
     ROOT_DIR,
     load_config,
 )
+from coddur.engine import PipelineEngine
 from coddur.orchestrator import CoddurOrchestrator, build_external_advisor_packet
+from coddur.pipeline import load_default_pipeline, merge_pipeline_with_defaults
+from coddur.remote import WindowsNodeController
 from coddur.store import TaskStore
 from coddur.updater import get_version_info, sync_from_github
 
 WEB_DIR = ROOT_DIR / "web"
 
 
+class CreateProjectRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    repo_url: str = ""
+    branch: str = "main"
+    workspace: Optional[str] = None
+    test_cmd: str = "pytest -q"
+    target_host: str = "local"  # "local" | "windows_5060"
+    max_fix_cycles: int = 4
+    pipeline: Optional[List[Dict[str, Any]]] = None
+
+
+class UpdatePipelineRequest(BaseModel):
+    pipeline: List[Dict[str, Any]]
+
+
 class CreateTaskRequest(BaseModel):
     goal: str = Field(..., min_length=3)
-    profile: str | None = None
-    workspace: str | None = None
+    project_id: str = ""
+    repo_url: str = ""
+    profile: Optional[str] = None
+    workspace: Optional[str] = None
     test_cmd: str = ""
+    mode: str = "pipeline"  # "pipeline" | "single_aider"
+    target_host: str = "local"  # "local" | "windows_5060"
+    pipeline: Optional[List[Dict[str, Any]]] = None
     start_immediately: bool = False
 
 
@@ -36,12 +58,16 @@ def create_app() -> FastAPI:
     config = load_config()
     store = TaskStore(DEFAULT_DATA_DIR / "coddur.db")
     orchestrator = CoddurOrchestrator(config=config, store=store)
+    engine = PipelineEngine(config=config, store=store)
+    windows_node = WindowsNodeController()
     ws_clients: Dict[str, Set[WebSocket]] = {}
 
-    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.1.0")
+    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.2.0")
     app.state.config = config
     app.state.store = store
     app.state.orchestrator = orchestrator
+    app.state.engine = engine
+    app.state.windows_node = windows_node
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -55,6 +81,23 @@ def create_app() -> FastAPI:
                 dead.append(ws)
         for ws in dead:
             ws_clients.get(task_id, set()).discard(ws)
+
+    def _launch_local_task(task: Dict[str, Any]) -> None:
+        mode = task.get("metadata", {}).get("mode", "pipeline")
+        if mode == "single_aider":
+            asyncio.create_task(
+                orchestrator.run_task(
+                    task["id"],
+                    on_log=lambda line: broadcast(task["id"], line),
+                )
+            )
+        else:
+            asyncio.create_task(
+                engine.run_pipeline_task(
+                    task["id"],
+                    on_log=lambda line: broadcast(task["id"], line),
+                )
+            )
 
     @app.get("/")
     async def index() -> FileResponse:
@@ -76,6 +119,7 @@ def create_app() -> FastAPI:
                 "online": lm_status.online,
                 "base_url": lm_status.base_url,
                 "models_count": len(lm_status.models),
+                "models": lm_status.models,
                 "lms_cli_available": lm_status.lms_cli_available,
             },
         }
@@ -91,6 +135,15 @@ def create_app() -> FastAPI:
             "message": res.message,
         }
 
+    @app.get("/api/remote/windows/status")
+    async def windows_status() -> dict:
+        st = await asyncio.to_thread(windows_node.check_status)
+        return st.__dict__
+
+    @app.post("/api/remote/windows/wake")
+    async def windows_wake() -> dict:
+        return await asyncio.to_thread(windows_node.ensure_services_running)
+
     @app.get("/api/profiles")
     async def list_profiles() -> dict:
         return {
@@ -98,33 +151,100 @@ def create_app() -> FastAPI:
             "profiles": {k: v.model_dump() for k, v in config.profiles.items()},
         }
 
+    @app.get("/api/pipeline/defaults")
+    async def pipeline_defaults() -> dict:
+        stages = load_default_pipeline()
+        return {"pipeline": [s.model_dump() for s in stages]}
+
+    @app.get("/api/projects")
+    async def list_projects() -> dict:
+        return {"projects": store.list_projects()}
+
+    @app.post("/api/projects")
+    async def create_project(req: CreateProjectRequest) -> dict:
+        slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in req.name.lower()).strip("-") or "proje"
+        workspace = req.workspace or str(DEFAULT_WORKSPACES_DIR / slug)
+        merged = [s.model_dump() for s in merge_pipeline_with_defaults(req.pipeline)]
+        return store.create_project(
+            name=req.name,
+            repo_url=req.repo_url,
+            branch=req.branch,
+            workspace=workspace,
+            test_cmd=req.test_cmd,
+            target_host=req.target_host,
+            max_fix_cycles=req.max_fix_cycles,
+            pipeline=merged,
+        )
+
+    @app.put("/api/projects/{project_id}/pipeline")
+    async def update_project_pipeline(project_id: str, req: UpdatePipelineRequest) -> dict:
+        proj = store.get_project(project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Proje bulunamadı")
+        merged = [s.model_dump() for s in merge_pipeline_with_defaults(req.pipeline)]
+        store.update_project_pipeline(project_id, merged)
+        return {"ok": True, "project_id": project_id, "pipeline": merged}
+
     @app.get("/api/tasks")
     async def list_tasks() -> dict:
         return {"tasks": store.list_tasks()}
 
     @app.post("/api/tasks")
     async def create_task(req: CreateTaskRequest) -> dict:
+        project = store.get_project(req.project_id) if req.project_id else None
+        target_host = req.target_host or (project["target_host"] if project else "local")
+
+        # Mac'ten Windows 5060 PC'ye uzaktan görev iletimi
+        if target_host == "windows_5060":
+            wake = await asyncio.to_thread(windows_node.ensure_services_running)
+            if not wake.get("ok"):
+                raise HTTPException(status_code=503, detail=wake.get("message", "Windows 5060 erişilemiyor"))
+            forward_payload = req.model_dump()
+            forward_payload["target_host"] = "local"
+            if project and not forward_payload.get("repo_url"):
+                forward_payload["repo_url"] = project["repo_url"]
+            if project and not forward_payload.get("test_cmd"):
+                forward_payload["test_cmd"] = project["test_cmd"]
+            if project and not forward_payload.get("pipeline"):
+                forward_payload["pipeline"] = project["pipeline"]
+            try:
+                remote_task = await asyncio.to_thread(
+                    windows_node.forward_task, "/api/tasks", forward_payload
+                )
+                return {"forwarded_to": windows_node.coddur_url, "task": remote_task}
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Windows 5060 iletim hatası: {exc}") from exc
+
         profile_name = req.profile or config.default_profile
         try:
             config.get_profile(profile_name)
         except KeyError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        workspace = req.workspace or str(DEFAULT_WORKSPACES_DIR / "default")
+        workspace = req.workspace or (project["workspace"] if project else str(DEFAULT_WORKSPACES_DIR / "default"))
+        test_cmd = req.test_cmd or (project["test_cmd"] if project else "")
+        merged_pipeline = [
+            s.model_dump()
+            for s in merge_pipeline_with_defaults(
+                req.pipeline or (project["pipeline"] if project else None)
+            )
+        ]
+
         task = store.create_task(
             goal=req.goal,
             profile=profile_name,
             workspace=workspace,
-            test_cmd=req.test_cmd,
+            test_cmd=test_cmd,
+            project_id=req.project_id,
+            metadata={
+                "mode": req.mode,
+                "repo_url": req.repo_url or (project["repo_url"] if project else ""),
+                "pipeline": merged_pipeline,
+            },
         )
 
         if req.start_immediately:
-            asyncio.create_task(
-                orchestrator.run_task(
-                    task["id"],
-                    on_log=lambda line: broadcast(task["id"], line),
-                )
-            )
+            _launch_local_task(task)
         return task
 
     @app.get("/api/tasks/{task_id}")
@@ -139,18 +259,14 @@ def create_app() -> FastAPI:
         task = store.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="Görev bulunamadı")
-        asyncio.create_task(
-            orchestrator.run_task(
-                task_id,
-                on_log=lambda line: broadcast(task_id, line),
-            )
-        )
+        _launch_local_task(task)
         return {"started": True, "task_id": task_id}
 
     @app.post("/api/tasks/{task_id}/stop")
     async def stop_task(task_id: str) -> dict:
-        stopped = await orchestrator.stop_task(task_id)
-        return {"stopped": stopped, "task_id": task_id}
+        stopped_orch = await orchestrator.stop_task(task_id)
+        stopped_eng = engine.request_stop(task_id)
+        return {"stopped": stopped_orch or stopped_eng, "task_id": task_id}
 
     @app.get("/api/tasks/{task_id}/advisor-packet")
     async def advisor_packet(task_id: str) -> dict:

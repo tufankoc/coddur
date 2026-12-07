@@ -1,0 +1,366 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Awaitable, Callable, Dict, List, Optional
+
+import httpx
+
+from coddur.config import CoddurConfig, ModelProfile
+from coddur.lmstudio import LMStudioBridge
+from coddur.orchestrator import build_aider_command, build_aider_env
+from coddur.pipeline import AgentStage, merge_pipeline_with_defaults
+from coddur.store import TaskStore
+
+LogCallback = Callable[[str], Awaitable[None]]
+
+
+def _collect_repo_snapshot(workspace: Path, max_files: int = 80) -> str:
+    """Araştırmacı ajan için proje dosya ağacının kompakt özetini çıkarır."""
+    ignore = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build"}
+    files: List[str] = []
+    for root, dirs, filenames in os.walk(workspace):
+        dirs[:] = [d for d in sorted(dirs) if d not in ignore]
+        for fname in sorted(filenames):
+            rel = Path(root, fname).relative_to(workspace)
+            files.append(str(rel))
+            if len(files) >= max_files:
+                break
+        if len(files) >= max_files:
+            break
+    tree_str = "\n".join(files) if files else "(boş klasör)"
+
+    agents_md = ""
+    for candidate in (workspace / ".coddur" / "AGENTS.md", workspace / "AGENTS.md", workspace / "README.md"):
+        if candidate.exists():
+            text = candidate.read_text(encoding="utf-8", errors="replace")[:2500]
+            agents_md += f"\n--- {candidate.name} ---\n{text}\n"
+            break
+    return f"Dosyalar:\n{tree_str}\n{agents_md}"
+
+
+def parse_plan_steps(plan_text: str, fallback_goal: str) -> List[str]:
+    """Baş Ajan çıktısından sıralı adım listesini çıkarır."""
+    steps: List[str] = []
+    for line in plan_text.splitlines():
+        cleaned = line.strip()
+        if not cleaned:
+            continue
+        m = re.match(r"^(?:\d+[\.\)]\s*|[-*]\s+)(.+)$", cleaned)
+        if m:
+            item = m.group(1).strip()
+            if len(item) >= 4:
+                steps.append(item)
+    return steps[:12] if steps else [fallback_goal]
+
+
+class PipelineEngine:
+    """Sıralı, 8 GB VRAM dostu, maliyet-farkındalıklı otonom ajan zinciri motoru.
+
+    Akış:
+      1. Repo hazırlığı (GitHub clone / pull + güvenli git başlangıç)
+      2. Araştırmacı (researcher) -> kod tabanı analizi
+      3. Baş Ajan (lead) -> atomik adım listesi (Kanban)
+      4. Her adım için:
+         a) Kodlayıcı (coder / Aider)
+         b) Tester (deterministik test komutu + doğrulama)
+         c) Hata Yöneticisi (fixer) -> test geçmezse kök neden + düzeltme döngüsü
+         d) Üst Danışman (advisor / expensive_escalation) -> YALNIZCA üst üste
+            `escalate_after_failures` hata sonrası ve `max_calls_per_run` bütçesi içinde
+    """
+
+    def __init__(self, config: CoddurConfig, store: TaskStore):
+        self.config = config
+        self.store = store
+        self.lmstudio = LMStudioBridge(
+            base_url=config.lmstudio.base_url,
+            api_key=config.lmstudio.api_key,
+        )
+        self._cancelled: set[str] = set()
+        self._running_procs: Dict[str, asyncio.subprocess.Process] = {}
+
+    def request_stop(self, task_id: str) -> bool:
+        self._cancelled.add(task_id)
+        proc = self._running_procs.get(task_id)
+        if proc:
+            proc.terminate()
+        self.store.update_status(task_id, "stopped")
+        self.store.append_log(task_id, "Zincir kullanıcı tarafından durduruldu.")
+        return True
+
+    async def _log(self, task_id: str, msg: str, on_log: Optional[LogCallback]) -> None:
+        self.store.append_log(task_id, msg)
+        if on_log:
+            await on_log(msg)
+
+    async def _call_chat_stage(
+        self,
+        stage: AgentStage,
+        user_prompt: str,
+        call_counts: Dict[str, int],
+    ) -> str:
+        used = call_counts.get(stage.role, 0)
+        if used >= stage.max_calls_per_run:
+            raise RuntimeError(
+                f"{stage.label} için çağrı bütçesi doldu ({used}/{stage.max_calls_per_run})."
+            )
+
+        if stage.provider == "lmstudio":
+            base_url = (stage.api_base or self.config.lmstudio.base_url).rstrip("/")
+            api_key = self.config.lmstudio.api_key
+            if self.config.lmstudio.auto_vram_swap:
+                ok, msg = self.lmstudio.ensure_model_loaded(stage.model, auto_swap=True)
+                if not ok:
+                    raise RuntimeError(msg)
+        else:
+            base_url = (stage.api_base or os.environ.get("CODDUR_ADVISOR_API_BASE") or "").rstrip("/")
+            api_key = os.environ.get(stage.api_key_env or "CODDUR_ADVISOR_API_KEY", "")
+            if not base_url or not api_key or not stage.model:
+                raise RuntimeError("Harici danışman API ayarları (api_base / api_key / model) eksik.")
+
+        payload = {
+            "model": stage.model,
+            "messages": [
+                {"role": "system", "content": stage.system_prompt or f"Sen {stage.label} ajanısın."},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.2,
+        }
+        async with httpx.AsyncClient(timeout=240.0) as client:
+            resp = await client.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        call_counts[stage.role] = used + 1
+        return data["choices"][0]["message"]["content"]
+
+    def _prepare_workspace(self, workspace: Path, repo_url: str, branch: str) -> str:
+        workspace.mkdir(parents=True, exist_ok=True)
+        if repo_url.strip():
+            if not (workspace / ".git").exists():
+                res = subprocess.run(
+                    ["git", "clone", "-b", branch or "main", repo_url.strip(), str(workspace)],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f"Git clone başarısız: {res.stderr.strip()}")
+                return f"Repo klonlandı: {repo_url}"
+            fetch = subprocess.run(["git", "-C", str(workspace), "fetch", "origin", branch or "main"], capture_output=True, text=True)
+            if fetch.returncode == 0:
+                subprocess.run(["git", "-C", str(workspace), "pull", "--ff-only", "origin", branch or "main"], capture_output=True, text=True)
+                return f"Repo güncellendi ({branch or 'main'})"
+            return "GitHub erişilemedi; yerel repo kopyasıyla devam ediliyor."
+
+        if not (workspace / ".git").exists():
+            subprocess.run(["git", "init"], cwd=str(workspace), capture_output=True, check=False)
+        return f"Yerel çalışma dizini hazır: {workspace}"
+
+    async def _run_shell_test(self, task_id: str, workspace: Path, test_cmd: str) -> tuple[bool, str]:
+        if not test_cmd.strip():
+            return True, "Test komutu tanımlı değil; atlandı."
+        proc = await asyncio.create_subprocess_shell(
+            test_cmd,
+            cwd=str(workspace),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self._running_procs[task_id] = proc
+        try:
+            out, _ = await proc.communicate()
+            text = out.decode("utf-8", errors="replace")
+            return proc.returncode == 0, text[-3000:]
+        finally:
+            self._running_procs.pop(task_id, None)
+
+    async def _run_coder_step(
+        self,
+        task_id: str,
+        workspace: Path,
+        coder: AgentStage,
+        instruction: str,
+        test_cmd: str,
+        on_log: Optional[LogCallback],
+    ) -> int:
+        aider_bin = shutil.which("aider")
+        if not aider_bin:
+            raise RuntimeError("`aider` bulunamadı. Kurmak için: uv tool install --python 3.12 aider-chat")
+
+        if self.config.lmstudio.auto_vram_swap:
+            self.lmstudio.ensure_model_loaded(coder.model, auto_swap=True)
+
+        temp_profile = ModelProfile(
+            label=coder.label,
+            architect_mode=bool(coder.editor_model and coder.editor_model != coder.model),
+            architect_model=coder.model,
+            editor_model=coder.editor_model or coder.model,
+            weak_model=coder.weak_model or "qwen/qwen3-4b-2507",
+        )
+        full_msg = f"{coder.system_prompt.strip()}\n\nGÖREV:\n{instruction}".strip()
+        cmd = build_aider_command(
+            goal=full_msg,
+            profile=temp_profile,
+            test_cmd=test_cmd,
+            aider_bin=aider_bin,
+        )
+        env = build_aider_env(self.config)
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(workspace),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self._running_procs[task_id] = proc
+        try:
+            assert proc.stdout is not None
+            async for raw_line in proc.stdout:
+                line = raw_line.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    await self._log(task_id, f"[coder] {line}", on_log)
+            return await proc.wait()
+        finally:
+            self._running_procs.pop(task_id, None)
+
+    async def run_pipeline_task(
+        self,
+        task_id: str,
+        on_log: Optional[LogCallback] = None,
+    ) -> str:
+        task = self.store.get_task(task_id)
+        if not task:
+            raise ValueError(f"Görev bulunamadı: {task_id}")
+
+        project = self.store.get_project(task["project_id"]) if task.get("project_id") else None
+        raw_pipeline = (project["pipeline"] if project else None) or task.get("metadata", {}).get("pipeline")
+        stages = merge_pipeline_with_defaults(raw_pipeline)
+        by_role = {s.role: s for s in stages if s.enabled}
+
+        workspace = Path(task["workspace"]).expanduser().resolve()
+        repo_url = (project["repo_url"] if project else "") or task.get("metadata", {}).get("repo_url", "")
+        branch = (project["branch"] if project else "main") or "main"
+        test_cmd = task["test_cmd"] or (project["test_cmd"] if project else "")
+        max_fix_cycles = int(project["max_fix_cycles"]) if project else 4
+        call_counts: Dict[str, int] = {}
+
+        self.store.update_status(task_id, "running", current_stage="setup")
+        try:
+            prep_msg = self._prepare_workspace(workspace, repo_url, branch)
+            await self._log(task_id, f"[setup] {prep_msg}", on_log)
+
+            snapshot = _collect_repo_snapshot(workspace)
+
+            # 1. Araştırmacı
+            research_notes = ""
+            if "researcher" in by_role and task_id not in self._cancelled:
+                self.store.update_status(task_id, "running", current_stage="researcher")
+                await self._log(task_id, f"[researcher] Analiz başlıyor ({by_role['researcher'].model})...", on_log)
+                research_notes = await self._call_chat_stage(
+                    by_role["researcher"],
+                    f"Ana Hedef:\n{task['goal']}\n\nProje Özeti:\n{snapshot}",
+                    call_counts,
+                )
+                await self._log(task_id, f"[researcher] Tamamlandı ({len(research_notes)} karakter).", on_log)
+
+            # 2. Baş Ajan (Plan / Kanban adımları)
+            step_titles = [task["goal"]]
+            if "lead" in by_role and task_id not in self._cancelled:
+                self.store.update_status(task_id, "running", current_stage="lead")
+                await self._log(task_id, f"[lead] Görev planı çıkarılıyor ({by_role['lead'].model})...", on_log)
+                plan_text = await self._call_chat_stage(
+                    by_role["lead"],
+                    f"Ana Hedef:\n{task['goal']}\n\nAraştırmacı Bulguları:\n{research_notes or snapshot}",
+                    call_counts,
+                )
+                step_titles = parse_plan_steps(plan_text, task["goal"])
+
+            steps_state = [{"index": i + 1, "title": t, "status": "pending", "attempts": 0} for i, t in enumerate(step_titles)]
+            self.store.set_steps(task_id, steps_state)
+            await self._log(task_id, f"[lead] {len(steps_state)} adım planlandı.", on_log)
+
+            # 3. Sıralı Uygulama + Test + Hata Yönetimi + Opsiyonel Pahalı API Escalation
+            coder = by_role.get("coder")
+            fixer = by_role.get("fixer")
+            advisor = by_role.get("advisor")
+
+            if not coder:
+                raise RuntimeError("Zincirde aktif `coder` aşaması bulunamadı.")
+
+            for step in steps_state:
+                if task_id in self._cancelled:
+                    return "stopped"
+
+                step["status"] = "running"
+                self.store.set_steps(task_id, steps_state)
+                instruction = f"Ana Hedef: {task['goal']}\nSıradaki Adım ({step['index']}/{len(steps_state)}): {step['title']}"
+                consecutive_failures = 0
+                passed = False
+
+                for attempt in range(1, max_fix_cycles + 2):
+                    if task_id in self._cancelled:
+                        return "stopped"
+                    step["attempts"] = attempt
+                    self.store.set_steps(task_id, steps_state)
+
+                    self.store.update_status(task_id, "running", current_stage=f"coder:{step['index']}")
+                    await self._log(task_id, f"[coder] Adım {step['index']} deneme {attempt}: {step['title']}", on_log)
+                    await self._run_coder_step(task_id, workspace, coder, instruction, test_cmd, on_log)
+
+                    self.store.update_status(task_id, "running", current_stage=f"tester:{step['index']}")
+                    ok, test_out = await self._run_shell_test(task_id, workspace, test_cmd)
+                    await self._log(task_id, f"[tester] Sonuç: {'PASS' if ok else 'FAIL'}", on_log)
+                    if ok:
+                        passed = True
+                        break
+
+                    consecutive_failures += 1
+                    # Yüksek maliyetli dış danışman SADECE yerel modeller üst üste takıldığında çağrılır
+                    if (
+                        advisor
+                        and consecutive_failures >= advisor.escalate_after_failures
+                        and call_counts.get(advisor.role, 0) < advisor.max_calls_per_run
+                    ):
+                        self.store.update_status(task_id, "running", current_stage=f"advisor:{step['index']}")
+                        await self._log(task_id, "[advisor] Yerel ajanlar kilitlendi — üst danışmana tek seferlik başvuruluyor...", on_log)
+                        advice = await self._call_chat_stage(
+                            advisor,
+                            f"Hedef: {task['goal']}\nTakılan Adım: {step['title']}\nTest Hatası:\n{test_out}",
+                            call_counts,
+                        )
+                        instruction = f"Üst Danışman Çözümü:\n{advice}\n\nBunu uygula ve testleri geçir."
+                    elif fixer and attempt <= max_fix_cycles:
+                        self.store.update_status(task_id, "running", current_stage=f"fixer:{step['index']}")
+                        await self._log(task_id, f"[fixer] Hata analiz ediliyor ({fixer.model})...", on_log)
+                        fix_plan = await self._call_chat_stage(
+                            fixer,
+                            f"Adım: {step['title']}\nTest Komutu: {test_cmd}\nHata Çıktısı:\n{test_out}",
+                            call_counts,
+                        )
+                        instruction = f"Test hatası düzeltmesi:\n{fix_plan}"
+                    else:
+                        instruction = f"Test başarısız oldu, şu hatayı düzelt:\n{test_out[-1500:]}"
+
+                step["status"] = "done" if passed else "failed"
+                self.store.set_steps(task_id, steps_state)
+                if not passed:
+                    self.store.update_status(task_id, "failed", current_stage=f"failed:{step['index']}")
+                    await self._log(task_id, f"[engine] Adım {step['index']} geçemedi; zincir durduruldu.", on_log)
+                    return "failed"
+
+            self.store.update_status(task_id, "completed", current_stage="done")
+            await self._log(task_id, "[engine] Tüm adımlar tamamlandı ve testler geçti.", on_log)
+            return "completed"
+        except Exception as exc:
+            self.store.update_status(task_id, "failed", current_stage="error")
+            await self._log(task_id, f"[engine] HATA: {exc}", on_log)
+            return "failed"
+        finally:
+            self._cancelled.discard(task_id)

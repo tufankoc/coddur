@@ -105,3 +105,68 @@ def test_updater_syncs_and_falls_back_offline(tmp_path: Path) -> None:
     assert res_off.offline is True
     assert res_off.updated is False
 
+
+def test_pipeline_defaults_and_custom_merge() -> None:
+    from coddur.pipeline import load_default_pipeline, merge_pipeline_with_defaults
+
+    defaults = load_default_pipeline()
+    roles = [s.role for s in defaults]
+    assert roles == ["researcher", "lead", "coder", "tester", "fixer", "advisor"]
+
+    advisor = next(s for s in defaults if s.role == "advisor")
+    assert advisor.enabled is False
+    assert advisor.budget_tier == "expensive_escalation"
+    assert advisor.max_calls_per_run == 1
+
+    # Boş sistem promptu verilirse varsayılan sistem promptu korunmalı
+    merged = merge_pipeline_with_defaults(
+        [
+            {"role": "coder", "model": "qwen2.5-coder-7b-instruct-abliterated", "system_prompt": "   "},
+            {"role": "lead", "system_prompt": "Sadece Rust yaz."},
+        ]
+    )
+    coder = next(s for s in merged if s.role == "coder")
+    lead = next(s for s in merged if s.role == "lead")
+    assert coder.model == "qwen2.5-coder-7b-instruct-abliterated"
+    assert "Kodlayıcı" in coder.system_prompt
+    assert lead.system_prompt == "Sadece Rust yaz."
+
+
+def test_parse_plan_steps_and_project_store(tmp_path: Path) -> None:
+    from coddur.engine import parse_plan_steps
+
+    plan = """
+    1. Veri modelini oluştur
+    2. API endpointlerini ekle
+    - Birim testlerini yaz ve doğrula
+    """
+    steps = parse_plan_steps(plan, "Yedek hedef")
+    assert steps == [
+        "Veri modelini oluştur",
+        "API endpointlerini ekle",
+        "Birim testlerini yaz ve doğrula",
+    ]
+
+    store = TaskStore(tmp_path / "coddur.db")
+    proj = store.create_project(
+        name="Coddur Self",
+        repo_url="https://github.com/tufankoc/coddur",
+        workspace=str(tmp_path / "coddur"),
+        target_host="windows_5060",
+    )
+    assert proj["name"] == "Coddur Self"
+    assert proj["target_host"] == "windows_5060"
+
+    task = store.create_task(
+        goal="Kendini geliştir",
+        profile="hybrid_27b_14b",
+        workspace=proj["workspace"],
+        project_id=proj["id"],
+    )
+    store.set_steps(task["id"], [{"index": 1, "title": "Adım 1", "status": "done", "attempts": 1}])
+    loaded = store.get_task(task["id"])
+    assert loaded is not None
+    assert loaded["project_id"] == proj["id"]
+    assert loaded["steps"][0]["status"] == "done"
+
+

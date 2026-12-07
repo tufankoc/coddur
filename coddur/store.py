@@ -13,7 +13,7 @@ def _utc_now() -> str:
 
 
 class TaskStore:
-    """Yerel SQLite görev deposu.
+    """Yerel SQLite proje, görev ve adım (Kanban) deposu.
 
     Arayüz bilinçli olarak sade tutuldu; ileride Supabase/Postgres backend'i
     eklendiğinde aynı metod imzalarıyla değiştirilebilir.
@@ -33,13 +33,33 @@ class TaskStore:
         with self._connect() as conn:
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    repo_url TEXT DEFAULT '',
+                    branch TEXT DEFAULT 'main',
+                    workspace TEXT NOT NULL,
+                    test_cmd TEXT DEFAULT '',
+                    target_host TEXT DEFAULT 'local',
+                    max_fix_cycles INTEGER DEFAULT 4,
+                    pipeline TEXT DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY,
+                    project_id TEXT DEFAULT '',
                     goal TEXT NOT NULL,
                     profile TEXT NOT NULL,
                     workspace TEXT NOT NULL,
                     test_cmd TEXT DEFAULT '',
                     status TEXT NOT NULL,
+                    current_stage TEXT DEFAULT '',
+                    steps TEXT DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     logs TEXT DEFAULT '[]',
@@ -47,13 +67,94 @@ class TaskStore:
                 )
                 """
             )
+            # Eski şemadan gelen veritabanları için güvenli kolon ekleme
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            for col, ddl in [
+                ("project_id", "TEXT DEFAULT ''"),
+                ("current_stage", "TEXT DEFAULT ''"),
+                ("steps", "TEXT DEFAULT '[]'"),
+            ]:
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
 
+    # --- Projects ---
+    def create_project(
+        self,
+        name: str,
+        workspace: str,
+        repo_url: str = "",
+        branch: str = "main",
+        test_cmd: str = "pytest -q",
+        target_host: str = "local",
+        max_fix_cycles: int = 4,
+        pipeline: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        proj_id = uuid.uuid4().hex[:10]
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO projects
+                    (id, name, repo_url, branch, workspace, test_cmd, target_host, max_fix_cycles, pipeline, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    proj_id,
+                    name,
+                    repo_url,
+                    branch,
+                    workspace,
+                    test_cmd,
+                    target_host,
+                    max_fix_cycles,
+                    json.dumps(pipeline or [], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+        return self.get_project(proj_id)  # type: ignore[return-value]
+
+    def get_project(self, project_id: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        return self._project_row_to_dict(row) if row else None
+
+    def list_projects(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+        return [self._project_row_to_dict(r) for r in rows]
+
+    def update_project_pipeline(self, project_id: str, pipeline: List[Dict[str, Any]]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE projects SET pipeline = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(pipeline, ensure_ascii=False), _utc_now(), project_id),
+            )
+
+    @staticmethod
+    def _project_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "repo_url": row["repo_url"],
+            "branch": row["branch"],
+            "workspace": row["workspace"],
+            "test_cmd": row["test_cmd"],
+            "target_host": row["target_host"],
+            "max_fix_cycles": row["max_fix_cycles"],
+            "pipeline": json.loads(row["pipeline"] or "[]"),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    # --- Tasks ---
     def create_task(
         self,
         goal: str,
         profile: str,
         workspace: str,
         test_cmd: str = "",
+        project_id: str = "",
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         task_id = uuid.uuid4().hex[:10]
@@ -61,16 +162,20 @@ class TaskStore:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO tasks (id, goal, profile, workspace, test_cmd, status, created_at, updated_at, logs, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO tasks
+                    (id, project_id, goal, profile, workspace, test_cmd, status, current_stage, steps, created_at, updated_at, logs, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
+                    project_id,
                     goal,
                     profile,
                     workspace,
                     test_cmd,
                     "queued",
+                    "",
+                    "[]",
                     now,
                     now,
                     "[]",
@@ -82,20 +187,33 @@ class TaskStore:
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        return self._row_to_dict(row) if row else None
+        return self._task_row_to_dict(row) if row else None
 
     def list_tasks(self, limit: int = 50) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
-        return [self._row_to_dict(r) for r in rows]
+        return [self._task_row_to_dict(r) for r in rows]
 
-    def update_status(self, task_id: str, status: str) -> None:
+    def update_status(self, task_id: str, status: str, current_stage: Optional[str] = None) -> None:
+        with self._connect() as conn:
+            if current_stage is not None:
+                conn.execute(
+                    "UPDATE tasks SET status = ?, current_stage = ?, updated_at = ? WHERE id = ?",
+                    (status, current_stage, _utc_now(), task_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+                    (status, _utc_now(), task_id),
+                )
+
+    def set_steps(self, task_id: str, steps: List[Dict[str, Any]]) -> None:
         with self._connect() as conn:
             conn.execute(
-                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
-                (status, _utc_now(), task_id),
+                "UPDATE tasks SET steps = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(steps, ensure_ascii=False), _utc_now(), task_id),
             )
 
     def append_log(self, task_id: str, message: str) -> None:
@@ -111,14 +229,17 @@ class TaskStore:
             )
 
     @staticmethod
-    def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         return {
             "id": row["id"],
+            "project_id": row["project_id"] or "",
             "goal": row["goal"],
             "profile": row["profile"],
             "workspace": row["workspace"],
             "test_cmd": row["test_cmd"],
             "status": row["status"],
+            "current_stage": row["current_stage"] or "",
+            "steps": json.loads(row["steps"] or "[]"),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "logs": json.loads(row["logs"] or "[]"),

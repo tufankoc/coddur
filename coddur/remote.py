@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import os
+import subprocess
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
+
+import httpx
+
+
+@dataclass
+class RemoteNodeStatus:
+    ssh_host: str
+    reachable: bool
+    lmstudio_online: bool
+    coddur_online: bool
+    coddur_url: str
+    gpu_summary: str = ""
+    error: Optional[str] = None
+
+
+class WindowsNodeController:
+    """Mac'ten aynı ağdaki Windows 5060 PC'yi kontrol eder ve gerektiğinde servisleri başlatır."""
+
+    def __init__(
+        self,
+        ssh_host: Optional[str] = None,
+        remote_ip: Optional[str] = None,
+        coddur_port: int = 8420,
+        remote_repo_dir: str = r"C:\Projects\coddur",
+    ):
+        self.ssh_host = (ssh_host or os.environ.get("WINDOWS_SSH_HOST") or "crawl@192.168.68.99").strip()
+        inferred_ip = self.ssh_host.split("@")[-1]
+        self.remote_ip = (remote_ip or os.environ.get("WINDOWS_IP") or inferred_ip).strip()
+        self.coddur_port = coddur_port
+        self.remote_repo_dir = remote_repo_dir
+        self.coddur_url = f"http://{self.remote_ip}:{self.coddur_port}"
+
+    def _ssh(self, remote_cmd: str, timeout: int = 8) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "ssh",
+                "-o",
+                "ConnectTimeout=4",
+                "-o",
+                "BatchMode=yes",
+                self.ssh_host,
+                remote_cmd,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def check_status(self) -> RemoteNodeStatus:
+        """Salt-okunur durum denetimi: çalışan hiçbir sürece veya VRAM'e dokunmaz."""
+        coddur_ok = False
+        try:
+            with httpx.Client(timeout=2.5) as client:
+                r = client.get(f"{self.coddur_url}/api/health")
+                coddur_ok = r.status_code == 200
+        except Exception:
+            coddur_ok = False
+
+        try:
+            probe = self._ssh(
+                "nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader "
+                "& echo ===LM=== & curl -s --max-time 2 http://127.0.0.1:1234/v1/models",
+                timeout=8,
+            )
+        except Exception as exc:
+            return RemoteNodeStatus(
+                ssh_host=self.ssh_host,
+                reachable=False,
+                lmstudio_online=False,
+                coddur_online=coddur_ok,
+                coddur_url=self.coddur_url,
+                error=str(exc),
+            )
+
+        if probe.returncode != 0 and "===LM===" not in probe.stdout:
+            return RemoteNodeStatus(
+                ssh_host=self.ssh_host,
+                reachable=False,
+                lmstudio_online=False,
+                coddur_online=coddur_ok,
+                coddur_url=self.coddur_url,
+                error=probe.stderr.strip() or "SSH erişilemedi",
+            )
+
+        parts = probe.stdout.split("===LM===")
+        gpu_line = parts[0].strip().splitlines()[0] if parts and parts[0].strip() else ""
+        lm_body = parts[1].strip() if len(parts) > 1 else ""
+        lm_ok = '"data"' in lm_body
+
+        return RemoteNodeStatus(
+            ssh_host=self.ssh_host,
+            reachable=True,
+            lmstudio_online=lm_ok,
+            coddur_online=coddur_ok,
+            coddur_url=self.coddur_url,
+            gpu_summary=gpu_line,
+        )
+
+    def ensure_services_running(
+        self,
+        start_lmstudio: bool = True,
+        start_coddur: bool = True,
+    ) -> Dict[str, Any]:
+        """PC açıksa kapalı olan LM Studio ve/veya Coddur sunucusunu arka planda başlatır."""
+        status = self.check_status()
+        if not status.reachable:
+            return {"ok": False, "message": f"Windows PC ({self.ssh_host}) erişilemiyor.", "status": status.__dict__}
+
+        actions: list[str] = []
+        if start_lmstudio and not status.lmstudio_online:
+            self._ssh("lms server start", timeout=15)
+            actions.append("LM Studio sunucusu başlatıldı")
+
+        if start_coddur and not status.coddur_online:
+            # Windows'ta kopmayan arka plan penceresi ile start_windows.bat başlat
+            bat_path = rf"{self.remote_repo_dir}\scripts\start_windows.bat"
+            ps_cmd = (
+                f'powershell -NoProfile -Command "Start-Process -FilePath \'{bat_path}\' '
+                f'-WorkingDirectory \'{self.remote_repo_dir}\' -WindowStyle Minimized"'
+            )
+            self._ssh(ps_cmd, timeout=15)
+            actions.append("Windows Coddur sunucusu arka planda başlatıldı")
+
+        if not actions:
+            actions.append("Tüm servisler zaten çalışıyor")
+
+        return {
+            "ok": True,
+            "actions": actions,
+            "coddur_url": self.coddur_url,
+        }
+
+    def forward_task(self, endpoint: str, payload: Dict[str, Any], timeout: float = 10.0) -> Dict[str, Any]:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(f"{self.coddur_url}{endpoint}", json=payload)
+            resp.raise_for_status()
+            return resp.json()
