@@ -401,6 +401,56 @@ class PipelineEngine:
         finally:
             self._running_procs.pop(task_id, None)
 
+    async def _translate_goal_to_english(
+        self,
+        goal: str,
+        by_role: Dict[str, AgentStage],
+        call_counts: Dict[str, int],
+        task_id: str,
+        project_id: str,
+        on_log: Optional[LogCallback],
+    ) -> str:
+        """Türkçe veya karma hedefleri yerel modellerin en yüksek verimi için teknik İngilizceye çevirir."""
+        # Zaten saf ASCII/İngilizce görünüyorsa ve Türkçe karakter/kelime yoksa çeviriyi atla
+        tr_chars = set("çğıöşüÇĞİÖŞÜ")
+        tr_words = ("istiyorum", "olsun", "yap", "ekle", "tasarla", "araştır", "kullan", "sitesi", "sitem", "oluştur")
+        lower = goal.lower()
+        looks_turkish = any(c in tr_chars for c in goal) or any(w in lower for w in tr_words)
+        if not looks_turkish:
+            return goal
+
+        translator_stage = AgentStage(
+            role="translator",
+            label="Çevirmen (TR → EN)",
+            enabled=True,
+            provider="lmstudio",
+            model=(by_role.get("tester") or by_role.get("researcher") or by_role.get("coder")).model,
+            max_calls_per_run=3,
+            system_prompt=(
+                "You are a precise technical translator. Translate the user's Turkish software or research goal "
+                "into clear, unambiguous English engineering instructions for AI coding/research agents. "
+                "If the user wants end-user UI text or final report prose to be in Turkish, explicitly state "
+                "'Keep all visible UI copy / final user-facing text in Turkish.' Output ONLY the English prompt."
+            ),
+        )
+        try:
+            en_goal = await self._call_chat_stage(
+                translator_stage,
+                f"Translate this goal to English for our agent pipeline:\n\n{goal}",
+                call_counts,
+                task_id=task_id,
+                project_id=project_id,
+                uncensored_fallback=by_role.get("uncensored"),
+                on_log=on_log,
+            )
+            cleaned = en_goal.strip()
+            if cleaned:
+                await self._log(task_id, f"[translator] TR → EN çevrildi: {cleaned[:160]}", on_log)
+                return cleaned
+        except Exception as exc:
+            await self._log(task_id, f"[translator] Çeviri atlandı ({exc}); orijinal hedef kullanılıyor.", on_log)
+        return goal
+
     async def run_pipeline_task(
         self,
         task_id: str,
@@ -426,22 +476,26 @@ class PipelineEngine:
         self.store.update_status(task_id, "running", current_stage="setup")
         active_wt: Optional[TaskWorktree] = None
         try:
+            proj_id = task.get("project_id", "")
+            working_goal = await self._translate_goal_to_english(
+                task["goal"], by_role, call_counts, task_id, proj_id, on_log
+            )
+
             # --- ARAŞTIRMA & RAPOR MODU (Kodlama / Aider olmadan saf çoklu ajan orkestrasyonu) ---
             if task_mode == "research":
                 workspace.mkdir(parents=True, exist_ok=True)
                 project_key = task.get("project_id") or workspace.name
-                proj_id = task.get("project_id", "")
                 uncensored_stage = by_role.get("uncensored")
-                sage_block = self.memory.format_recall_block(project_key, task["goal"], limit=5)
+                sage_block = self.memory.format_recall_block(project_key, working_goal, limit=5)
 
                 # 1. Araştırmacı
                 research_out = ""
                 if "researcher" in by_role:
                     self.store.update_status(task_id, "running", current_stage="research:researcher")
-                    await self._log(task_id, f"[research] Araştırmacı çalışıyor ({by_role['researcher'].model})...", on_log)
+                    await self._log(task_id, f"[research] Researcher running ({by_role['researcher'].model})...", on_log)
                     research_out = await self._call_chat_stage(
                         by_role["researcher"],
-                        f"Araştırma Hedefi:\n{task['goal']}\n\n{sage_block}",
+                        f"Research Goal:\n{working_goal}\n\n{sage_block}",
                         call_counts,
                         task_id=task_id,
                         project_id=proj_id,
@@ -450,21 +504,21 @@ class PipelineEngine:
                     )
 
                 # 2. Baş Komutan alt araştırma başlıklarını (TODO) çıkarır
-                todos = [{"assigned_to": "researcher", "title": task["goal"]}]
+                todos = [{"assigned_to": "researcher", "title": working_goal}]
                 if "lead" in by_role:
                     self.store.update_status(task_id, "running", current_stage="research:lead")
-                    await self._log(task_id, f"[research] Baş Komutan araştırma planı çıkarıyor ({by_role['lead'].model})...", on_log)
+                    await self._log(task_id, f"[research] Commander planning subtopics ({by_role['lead'].model})...", on_log)
                     plan_text = await self._call_chat_stage(
                         by_role["lead"],
-                        f"Araştırma Hedefi:\n{task['goal']}\n\nÖn Bulgular:\n{research_out}\n\n"
-                        "Bunu 3-5 derin araştırma/analiz alt başlığına böl (`1. [researcher] ...`, `2. [uncensored] ...`).",
+                        f"Research Goal:\n{working_goal}\n\nInitial Findings:\n{research_out}\n\n"
+                        "Break this into 3-5 deep research subtopics (`1. [researcher] ...`, `2. [uncensored] ...`).",
                         call_counts,
                         task_id=task_id,
                         project_id=proj_id,
                         uncensored_fallback=uncensored_stage,
                         on_log=on_log,
                     )
-                    todos = parse_commander_todos(plan_text, task["goal"])
+                    todos = parse_commander_todos(plan_text, working_goal)
 
                 steps_state = [
                     {"index": i + 1, "title": t["title"], "assigned_to": t["assigned_to"], "status": "pending", "attempts": 1}
@@ -539,21 +593,20 @@ class PipelineEngine:
 
             # 1. Araştırmacı (yalnızca başlangıçta 1 kez)
             uncensored_stage = by_role.get("uncensored")
-            proj_id = task.get("project_id", "")
             research_notes = ""
             if "researcher" in by_role and task_id not in self._cancelled:
                 self.store.update_status(task_id, "running", current_stage="researcher")
-                await self._log(task_id, f"[researcher] Analiz başlıyor ({by_role['researcher'].model})...", on_log)
+                await self._log(task_id, f"[researcher] Analyzing repo ({by_role['researcher'].model})...", on_log)
                 research_notes = await self._call_chat_stage(
                     by_role["researcher"],
-                    f"Ana Hedef:\n{task['goal']}\n\nProje Özeti:\n{snapshot}",
+                    f"Main Goal:\n{working_goal}\n\nRepository Snapshot:\n{snapshot}",
                     call_counts,
                     task_id=task_id,
                     project_id=proj_id,
                     uncensored_fallback=uncensored_stage,
                     on_log=on_log,
                 )
-                await self._log(task_id, f"[researcher] Tamamlandı ({len(research_notes)} karakter).", on_log)
+                await self._log(task_id, f"[researcher] Completed ({len(research_notes)} chars).", on_log)
 
             coder = by_role.get("coder")
             tester_stage = by_role.get("tester")
@@ -573,20 +626,20 @@ class PipelineEngine:
                     return "stopped"
 
                 # Faz A: Baş Komutan mevcut duruma/rapora göre bu turun TODO listesini çıkarır
-                todos = [{"assigned_to": "coder", "title": task["goal"]}]
+                todos = [{"assigned_to": "coder", "title": working_goal}]
                 if "lead" in by_role:
                     self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:lead")
                     await self._log(
                         task_id,
-                        f"[tur {cycle}/{max_cycles} • lead] Baş Komutan TODO dağıtıyor ({by_role['lead'].model})...",
+                        f"[tur {cycle}/{max_cycles} • lead] Commander assigning TODOs ({by_role['lead'].model})...",
                         on_log,
                     )
                     lead_prompt = (
-                        f"Tur: {cycle}/{max_cycles}\n"
-                        f"Ana Hedef:\n{task['goal']}\n\n"
-                        f"Güncel Durum / Önceki Tur Raporu:\n{last_report}\n\n"
-                        "Not: Bir kerede mükemmel olmak zorunda değil; bu turda çözülecek net TODO'ları `[coder]` / `[uncensored]` şeklinde listele. "
-                        "Eğer hedef tamamen bitti ve tüm testler geçtiyse sadece `ALL_DONE` yaz."
+                        f"Cycle: {cycle}/{max_cycles}\n"
+                        f"Main Goal:\n{working_goal}\n\n"
+                        f"Current State / Latest Report:\n{last_report}\n\n"
+                        "Note: It does not need to be perfect in one pass. List concrete TODO items for this cycle as "
+                        "`1. [coder] ...` or `2. [uncensored] ...`. If everything is complete and tests pass, reply ONLY: ALL_DONE."
                     )
                     plan_text = await self._call_chat_stage(
                         by_role["lead"],
@@ -598,9 +651,9 @@ class PipelineEngine:
                         on_log=on_log,
                     )
                     if "ALL_DONE" in plan_text.upper() and cycle > 1 and consecutive_failures == 0:
-                        await self._log(task_id, f"[tur {cycle}] Baş Komutan tüm işlerin tamamlandığını onayladı (ALL_DONE).", on_log)
+                        await self._log(task_id, f"[tur {cycle}] Commander confirmed ALL_DONE.", on_log)
                         break
-                    todos = parse_commander_todos(plan_text, task["goal"])
+                    todos = parse_commander_todos(plan_text, working_goal)
 
                 steps_state: List[Dict[str, object]] = [
                     {
@@ -634,8 +687,8 @@ class PipelineEngine:
                         step["status"] = "running"
                         self.store.set_steps(task_id, steps_state)
                         instruction = (
-                            f"Tur {cycle} — Ana Hedef: {task['goal']}\n"
-                            f"Uygulanacak TODO ({step['index']}/{len(steps_state)}): {step['title']}"
+                            f"Cycle {cycle} — Main Goal: {working_goal}\n"
+                            f"Execute TODO ({step['index']}/{len(steps_state)}): {step['title']}"
                         )
                         if role_name == "coder":
                             # Ara adımlarda test çalıştırmıyoruz (test_cmd=""); test en son toplu koşacak!

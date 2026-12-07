@@ -128,7 +128,7 @@ def test_pipeline_defaults_and_custom_merge() -> None:
     coder = next(s for s in merged if s.role == "coder")
     lead = next(s for s in merged if s.role == "lead")
     assert coder.model == "qwen2.5-coder-7b-instruct-abliterated"
-    assert "Kodlayıcı" in coder.system_prompt
+    assert "Coder" in coder.system_prompt
     assert lead.system_prompt == "Sadece Rust yaz."
 
 
