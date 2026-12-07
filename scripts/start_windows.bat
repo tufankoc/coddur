@@ -12,7 +12,7 @@ if %errorlevel%==0 (
     git reset --hard origin/main >nul 2>&1
     echo [coddur] Guncel surum hazir:
     git log -1 --oneline
-    uv sync >nul 2>&1
+    uv sync --extra dev >nul 2>&1
 ) else (
     echo [coddur] Internet yok veya GitHub erisilemedi - yerel surumle devam ediliyor.
 )

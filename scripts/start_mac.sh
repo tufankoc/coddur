@@ -9,7 +9,7 @@ if git fetch origin main >/dev/null 2>&1; then
   fi
   git reset --hard origin/main >/dev/null 2>&1
   echo "[coddur] Güncel sürüm hazır: $(git log -1 --oneline)"
-  uv sync >/dev/null 2>&1 || true
+  uv sync --extra dev >/dev/null 2>&1 || true
 else
   echo "[coddur] İnternet yok veya GitHub erişilemedi — yerel sürümle devam ediliyor."
 fi
