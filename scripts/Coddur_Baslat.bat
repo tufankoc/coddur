@@ -73,7 +73,7 @@ set "CODDUR_PORT=8420"
 set "LMSTUDIO_URL=http://127.0.0.1:1234/v1"
 
 rem Sunucu ayaga kalkarken tarayiciyi 6 saniye sonra ac
-start "" /b cmd /c "timeout /t 6 /nobreak >nul & start http://127.0.0.1:8420"
+start "" /b cmd /c "ping -n 7 127.0.0.1 >nul & start http://127.0.0.1:8420"
 
 %RUN_CMD%
 
