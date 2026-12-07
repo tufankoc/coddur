@@ -79,14 +79,13 @@ def parse_plan_steps(plan_text: str, fallback_goal: str) -> List[str]:
 
 
 def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, str]]:
-    """Baş Komutan çıktısından `[rol] görev` formatında atanmış TODO listesi çıkarır."""
+    """Baş Komutan çıktısından `[rol] başlık | PROMPT: özel talimat` formatında TODO listesi çıkarır."""
     todos: List[Dict[str, str]] = []
     current_role = "coder"
     for line in plan_text.splitlines():
         cleaned = line.strip()
         if not cleaned:
             continue
-        # Sadece rol başlığı içeren satırları (örn: "3. **[coder]**") rol değiştirici olarak işle
         header_only = re.match(
             r"^(?:\d+[\.\)]\s*|[-*]\s+)?\*{0,2}\[([a-zA-Z0-9_-]+)\]\*{0,2}(?:\s*\([^)]*\))?:?\s*$",
             cleaned,
@@ -101,10 +100,22 @@ def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, 
         )
         if m:
             assigned = (m.group(1) or current_role).lower()
-            title = m.group(2).strip().strip("*")
-            if len(title) >= 6 and not title.startswith("```"):
-                todos.append({"assigned_to": assigned, "title": title})
-    return todos[:8] if todos else [{"assigned_to": "coder", "title": fallback_goal}]
+            raw_body = m.group(2).strip().strip("*")
+            if len(raw_body) < 6 or raw_body.startswith("```"):
+                continue
+            custom_prompt = ""
+            title = raw_body
+            if "| PROMPT:" in raw_body:
+                parts = raw_body.split("| PROMPT:", 1)
+                title = parts[0].strip().strip("*")
+                custom_prompt = parts[1].strip()
+            elif "| prompt:" in raw_body.lower():
+                idx = raw_body.lower().index("| prompt:")
+                title = raw_body[:idx].strip().strip("*")
+                custom_prompt = raw_body[idx + 9 :].strip()
+            if len(title) >= 4:
+                todos.append({"assigned_to": assigned, "title": title, "custom_prompt": custom_prompt})
+    return todos[:8] if todos else [{"assigned_to": "coder", "title": fallback_goal, "custom_prompt": ""}]
 
 
 def group_todos_by_model(
@@ -623,19 +634,20 @@ class PipelineEngine:
             if not coder:
                 raise RuntimeError("Zincirde aktif `coder` aşaması bulunamadı.")
 
-            # 2. Tur Bazlı Baş Komutan -> Model Bazlı Toplu TODO -> Toplu Test & Rapor Döngüsü
+            # 2. Tur Bazlı Ana Coddur (Baş Komutan) -> Model Bazlı Toplu TODO -> Toplu Test & Rapor Döngüsü
             max_cycles = max(2, max_fix_cycles + 2)
             loop_guard = RepetitionGuard(max_consecutive=3)
             last_report = research_notes or snapshot
             consecutive_failures = 0
             all_completed_titles: List[str] = []
+            master_todos: List[Dict[str, object]] = []
 
             for cycle in range(1, max_cycles + 1):
                 if task_id in self._cancelled:
                     return "stopped"
 
-                # Faz A: Baş Komutan mevcut duruma/rapora göre bu turun TODO listesini çıkarır
-                todos = [{"assigned_to": "coder", "title": working_goal}]
+                # Faz A: Ana Coddur (Baş Komutan) her ajana özel promptla yeni TODO'ları çıkarır
+                todos = [{"assigned_to": "coder", "title": working_goal, "custom_prompt": ""}]
                 if "lead" in by_role:
                     self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:lead")
                     await self._log(
@@ -643,12 +655,19 @@ class PipelineEngine:
                         f"[tur {cycle}/{max_cycles} • lead] Commander assigning TODOs ({by_role['lead'].model})...",
                         on_log,
                     )
+                    done_summary = (
+                        "\n".join(f"- [DONE] {t}" for t in all_completed_titles[-15:])
+                        if all_completed_titles
+                        else "(none yet)"
+                    )
                     lead_prompt = (
                         f"Cycle: {cycle}/{max_cycles}\n"
                         f"Main Goal:\n{working_goal}\n\n"
+                        f"Completed TODOs so far:\n{done_summary}\n\n"
                         f"Current State / Latest Report:\n{last_report}\n\n"
-                        "Note: It does not need to be perfect in one pass. List concrete TODO items for this cycle as "
-                        "`1. [coder] ...` or `2. [uncensored] ...`. If everything is complete and tests pass, reply ONLY: ALL_DONE."
+                        "Assign concrete TODO items for this cycle with tailored prompts using: "
+                        "`1. [coder] Short title | PROMPT: Exact instructions`. "
+                        "If everything is complete and tests pass, reply ONLY: ALL_DONE."
                     )
                     plan_text = await self._call_chat_stage(
                         by_role["lead"],
@@ -664,21 +683,26 @@ class PipelineEngine:
                         break
                     todos = parse_commander_todos(plan_text, working_goal)
 
-                steps_state: List[Dict[str, object]] = [
+                start_idx = len(master_todos) + 1
+                cycle_steps: List[Dict[str, object]] = [
                     {
-                        "index": i + 1,
+                        "index": start_idx + i,
+                        "cycle": cycle,
                         "title": t["title"],
                         "assigned_to": t["assigned_to"],
+                        "custom_prompt": t.get("custom_prompt", ""),
                         "status": "pending",
+                        "done": False,
                         "attempts": cycle,
                     }
                     for i, t in enumerate(todos)
                 ]
-                self.store.set_steps(task_id, steps_state)
-                await self._log(task_id, f"[tur {cycle}] {len(steps_state)} TODO adımı model bazlı gruplandı.", on_log)
+                master_todos.extend(cycle_steps)
+                self.store.set_steps(task_id, master_todos)
+                await self._log(task_id, f"[tur {cycle}] {len(cycle_steps)} yeni TODO eklendi (toplam {len(master_todos)}).", on_log)
 
                 # Faz B: Model Bazlı Toplu Yürütme (bir model kendi tüm TODO'larını bitirmeden diğerine geçilmez!)
-                grouped = group_todos_by_model(steps_state, by_role)
+                grouped = group_todos_by_model(cycle_steps, by_role)
                 for role_name, model_id, batch_items in grouped:
                     if task_id in self._cancelled:
                         return "stopped"
@@ -694,16 +718,16 @@ class PipelineEngine:
                         if task_id in self._cancelled:
                             return "stopped"
                         step["status"] = "running"
-                        self.store.set_steps(task_id, steps_state)
+                        self.store.set_steps(task_id, master_todos)
+                        tailored = str(step.get("custom_prompt") or "").strip()
                         instruction = (
                             f"Cycle {cycle} — Main Goal: {working_goal}\n"
-                            f"Execute TODO ({step['index']}/{len(steps_state)}): {step['title']}"
+                            f"TODO #{step['index']}: {step['title']}\n"
+                            + (f"\nCommander's Tailored Prompt:\n{tailored}" if tailored else "")
                         )
                         if role_name == "coder":
-                            # Ara adımlarda test çalıştırmıyoruz (test_cmd=""); test en son toplu koşacak!
                             await self._run_coder_step(task_id, run_dir, stage_obj, instruction, "", on_log)
                         else:
-                            # uncensored / researcher vb. sohbet tabanlı uzman ajanlar
                             await self._call_chat_stage(
                                 stage_obj,
                                 instruction,
@@ -714,8 +738,9 @@ class PipelineEngine:
                                 on_log=on_log,
                             )
                         step["status"] = "done"
+                        step["done"] = True
                         all_completed_titles.append(str(step["title"]))
-                        self.store.set_steps(task_id, steps_state)
+                        self.store.set_steps(task_id, master_todos)
 
                 # Faz C: Haritayı Güncelle + En Son Toplu Test + Diff İnceleme + Raporlama
                 project_map_md = refresh_project_map(

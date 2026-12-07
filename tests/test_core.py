@@ -257,11 +257,17 @@ def test_refusal_detector_and_commander_todos_and_warroom(tmp_path: Path) -> Non
     assert detect_refusal("def add(a, b): return a + b").refused is False
 
     todos = parse_commander_todos(
-        "1. [coder] API endpointini yaz\n2. [uncensored] Paket analizini çöz\n3. [tester] pytest koş",
+        "1. [coder] API endpointini yaz | PROMPT: Create FastAPI route with Pydantic validation\n"
+        "2. [uncensored] Paket analizini çöz\n"
+        "3. [tester] pytest koş",
         "yedek",
     )
-    assert todos[0] == {"assigned_to": "coder", "title": "API endpointini yaz"}
-    assert todos[1] == {"assigned_to": "uncensored", "title": "Paket analizini çöz"}
+    assert todos[0] == {
+        "assigned_to": "coder",
+        "title": "API endpointini yaz",
+        "custom_prompt": "Create FastAPI route with Pydantic validation",
+    }
+    assert todos[1] == {"assigned_to": "uncensored", "title": "Paket analizini çöz", "custom_prompt": ""}
 
     store = TaskStore(tmp_path / "coddur.db")
     msg = store.record_agent_message(

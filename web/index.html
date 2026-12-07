@@ -205,10 +205,10 @@
 
             <div class="rounded-2xl bg-zinc-900/70 border border-white/10 p-4">
               <div class="flex items-center justify-between mb-3">
-                <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Baş Komutan TODO Tahtası</h2>
-                <span id="active-stage-badge" class="text-[11px] font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400">—</span>
+                <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Tüm TODO'lar (Yapıldı / Yapılmadı)</h2>
+                <span id="active-stage-badge" class="text-[11px] font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300">0/0</span>
               </div>
-              <div id="pane-todos" class="space-y-2 text-xs text-zinc-500">Bir görev başladığında adımlar burada görünecek.</div>
+              <div id="pane-todos" class="space-y-2 max-h-[42vh] overflow-y-auto text-xs text-zinc-500">Bir görev başladığında tüm TODO'lar burada görünecek.</div>
             </div>
           </div>
 
@@ -225,7 +225,9 @@
               </div>
             </div>
 
-            <div id="subpane-warroom" class="space-y-3 overflow-y-auto max-h-[62vh] pr-1"></div>
+            <!-- Ajan Bazlı Ayrı Konuşma Filtresi -->
+            <div id="warroom-filters" class="flex flex-wrap gap-1.5 mb-3"></div>
+            <div id="subpane-warroom" class="space-y-3 overflow-y-auto max-h-[58vh] pr-1"></div>
             <div id="subpane-logs" class="hidden">
               <pre id="log-output" class="rounded-xl bg-zinc-950 border border-white/10 p-3.5 text-xs font-mono text-zinc-300 max-h-[62vh] overflow-y-auto"></pre>
             </div>
@@ -409,6 +411,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

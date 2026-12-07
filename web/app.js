@@ -4,6 +4,8 @@ let activeSocket = null;
 let currentPipeline = [];
 let projectsCache = [];
 let availableModels = [];
+let warRoomMessagesCache = [];
+let selectedAgentRole = "all";
 
 async function fetchJSON(url, opts = {}, timeoutMs = 8000) {
   const ctrl = new AbortController();
@@ -473,39 +475,103 @@ async function loadTasks() {
 
 function renderTodos(steps) {
   const host = document.getElementById("pane-todos");
+  const badge = document.getElementById("active-stage-badge");
   if (!steps || !steps.length) {
+    if (badge) badge.textContent = "0/0";
     host.innerHTML = '<div class="text-xs text-zinc-500">Baş Komutan henüz TODO oluşturmadı.</div>';
     return;
   }
+  const doneCount = steps.filter((s) => s.status === "done" || s.done).length;
+  if (badge) badge.textContent = `${doneCount}/${steps.length} Yapıldı`;
+
   host.innerHTML = steps
     .map((s) => {
-      const stCls =
-        s.status === "done"
-          ? "bg-emerald-500/15 text-emerald-300"
-          : s.status === "running"
-          ? "bg-sky-500/15 text-sky-300"
-          : s.status === "failed"
-          ? "bg-red-500/15 text-red-300"
-          : "bg-zinc-800 text-zinc-400";
+      const isDone = s.status === "done" || s.done;
+      const isRun = s.status === "running";
+      const isFail = s.status === "failed";
+      const icon = isDone ? "✓" : isRun ? "●" : isFail ? "✕" : "○";
+      const iconCls = isDone
+        ? "text-emerald-400"
+        : isRun
+        ? "text-sky-400"
+        : isFail
+        ? "text-red-400"
+        : "text-zinc-500";
+      const statusText = isDone ? "Yapıldı" : isRun ? "Çalışıyor" : isFail ? "Kaldı" : "Yapılmadı";
+      const stCls = isDone
+        ? "bg-emerald-500/15 text-emerald-300"
+        : isRun
+        ? "bg-sky-500/15 text-sky-300"
+        : isFail
+        ? "bg-red-500/15 text-red-300"
+        : "bg-zinc-800 text-zinc-400";
+      const customPromptHtml = s.custom_prompt
+        ? `<details class="mt-1.5"><summary class="text-[10px] text-zinc-500 hover:text-zinc-300 cursor-pointer">Ana Coddur Özel Promptu</summary><pre class="mt-1 p-2 rounded bg-zinc-900 text-[10px] font-mono text-zinc-300">${escapeHtml(s.custom_prompt)}</pre></details>`
+        : "";
       return `
-        <div class="p-2.5 rounded-xl bg-zinc-950/70 border border-white/5 flex items-start justify-between gap-2">
-          <div class="min-w-0">
-            <span class="inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 mr-1.5">${escapeHtml(s.assigned_to || "coder")}</span>
-            <span class="text-xs text-zinc-200">${s.index}. ${escapeHtml(s.title)}</span>
+        <div class="p-2.5 rounded-xl bg-zinc-950/70 border ${isDone ? "border-emerald-500/20" : "border-white/5"}">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0 flex items-start gap-2">
+              <span class="font-bold text-xs ${iconCls} mt-0.5">${icon}</span>
+              <div class="min-w-0">
+                <span class="inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 mr-1">${escapeHtml(s.assigned_to || "coder")}</span>
+                ${s.cycle ? `<span class="text-[10px] font-mono text-zinc-500 mr-1">T${s.cycle}</span>` : ""}
+                <span class="text-xs ${isDone ? "text-zinc-400 line-through" : "text-zinc-100"}">${s.index}. ${escapeHtml(s.title)}</span>
+              </div>
+            </div>
+            <span class="shrink-0 text-[10px] font-mono px-2 py-0.5 rounded-full ${stCls}">${statusText}</span>
           </div>
-          <span class="shrink-0 text-[10px] font-mono px-2 py-0.5 rounded-full ${stCls}">${escapeHtml(s.status)}</span>
+          ${customPromptHtml}
         </div>`;
     })
     .join("");
 }
 
+function renderWarRoomFilters(messages) {
+  const host = document.getElementById("warroom-filters");
+  if (!host) return;
+  const counts = {};
+  const labels = {};
+  messages.forEach((m) => {
+    counts[m.role] = (counts[m.role] || 0) + 1;
+    labels[m.role] = m.label || m.role;
+  });
+  const roles = Object.keys(counts);
+  const pills = [
+    { role: "all", text: `Tümü (${messages.length})` },
+    ...roles.map((r) => ({ role: r, text: `${labels[r]} (${counts[r]})` })),
+  ];
+  host.innerHTML = pills
+    .map((p) => {
+      const active = selectedAgentRole === p.role;
+      return `<button data-filter-role="${escapeHtml(p.role)}" class="px-2.5 py-1 rounded-full text-[11px] font-medium transition ${
+        active
+          ? "bg-indigo-500/25 text-indigo-200 border border-indigo-400/50"
+          : "bg-zinc-950/80 text-zinc-400 hover:text-white border border-white/10"
+      }">${escapeHtml(p.text)}</button>`;
+    })
+    .join("");
+  host.querySelectorAll("[data-filter-role]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      selectedAgentRole = btn.dataset.filterRole;
+      renderMessages(warRoomMessagesCache);
+    })
+  );
+}
+
 function renderMessages(messages) {
+  warRoomMessagesCache = messages || [];
+  renderWarRoomFilters(warRoomMessagesCache);
   const host = document.getElementById("subpane-warroom");
-  if (!messages.length) {
-    host.innerHTML = '<div class="rounded-xl bg-zinc-950/60 border border-white/5 p-5 text-center text-xs text-zinc-500">Henüz yapay zeka konuşması yok. Görev başlatıldığında hangi modele ne sorulduğu ve tam cevabı burada canlı akacak.</div>';
+  const filtered =
+    selectedAgentRole === "all"
+      ? warRoomMessagesCache
+      : warRoomMessagesCache.filter((m) => m.role === selectedAgentRole);
+  if (!filtered.length) {
+    host.innerHTML = '<div class="rounded-xl bg-zinc-950/60 border border-white/5 p-5 text-center text-xs text-zinc-500">Bu filtrede henüz yapay zeka konuşması yok.</div>';
     return;
   }
-  host.innerHTML = messages
+  host.innerHTML = filtered
     .map((m) => {
       const borderCls = m.status === "refused" ? "border-amber-500/50" : "border-white/10";
       const tagCls =
