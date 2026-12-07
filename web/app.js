@@ -113,7 +113,7 @@ on("proj-form", "submit", async (ev) => {
     name: document.getElementById("m-proj-name").value.trim(),
     description: document.getElementById("m-proj-desc").value.trim(),
     test_cmd: "auto",
-    target_host: document.getElementById("m-proj-host").value,
+    target_host: "windows_5060",
     pipeline: readPipelineFromEditor(),
   };
   const created = await fetchJSON("/api/projects", { method: "POST", body: JSON.stringify(payload) });
@@ -342,7 +342,6 @@ function selectProject(projectId) {
   }
   document.getElementById("active-proj-desc").textContent = proj.description || proj.workspace;
   document.getElementById("test-cmd").value = proj.test_cmd || "auto";
-  document.getElementById("target-host").value = proj.target_host || "local";
   if (proj.pipeline && proj.pipeline.length) renderPipelineEditor(proj.pipeline);
   renderProjectsList();
   loadWarRoomMessages();
@@ -588,7 +587,7 @@ async function submitTask(startImmediately) {
     project_id: proj ? proj.id : "",
     repo_url: proj ? proj.repo_url : "",
     test_cmd: document.getElementById("test-cmd").value.trim() || "auto",
-    target_host: document.getElementById("target-host").value,
+    target_host: "windows_5060",
     mode,
     pipeline: readPipelineFromEditor(),
     start_immediately: startImmediately,
