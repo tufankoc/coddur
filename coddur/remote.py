@@ -114,18 +114,22 @@ class WindowsNodeController:
 
         actions: list[str] = []
         if start_lmstudio and not status.lmstudio_online:
-            self._ssh("lms server start", timeout=15)
+            self._ssh(
+                r'if exist "%USERPROFILE%\.lmstudio\bin\lms.exe" ("%USERPROFILE%\.lmstudio\bin\lms.exe" server start) else (lms server start)',
+                timeout=20,
+            )
             actions.append("LM Studio sunucusu başlatıldı")
 
         if start_coddur and not status.coddur_online:
-            # Windows'ta kopmayan arka plan penceresi ile start_windows.bat başlat
+            # Windows OpenSSH oturumu kapanınca ölmemesi için Task Scheduler üzerinden başlat
             bat_path = rf"{self.remote_repo_dir}\scripts\start_windows.bat"
-            ps_cmd = (
-                f'powershell -NoProfile -Command "Start-Process -FilePath \'{bat_path}\' '
-                f'-WorkingDirectory \'{self.remote_repo_dir}\' -WindowStyle Minimized"'
+            sched_cmd = (
+                f'schtasks /Create /F /TN "CoddurServer" /SC ONCE /ST 00:00 '
+                f'/TR "cmd.exe /c \\"{bat_path}\\"" >nul 2>&1 & '
+                f'schtasks /Run /TN "CoddurServer"'
             )
-            self._ssh(ps_cmd, timeout=15)
-            actions.append("Windows Coddur sunucusu arka planda başlatıldı")
+            self._ssh(sched_cmd, timeout=15)
+            actions.append("Windows Coddur sunucusu Task Scheduler ile başlatıldı")
 
         if not actions:
             actions.append("Tüm servisler zaten çalışıyor")
