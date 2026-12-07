@@ -99,7 +99,7 @@ on("proj-form", "submit", async (ev) => {
     repo_url: document.getElementById("m-proj-repo").value.trim(),
     name: document.getElementById("m-proj-name").value.trim(),
     description: document.getElementById("m-proj-desc").value.trim(),
-    test_cmd: document.getElementById("m-proj-test").value.trim() || "uv run pytest -q",
+    test_cmd: "auto",
     target_host: document.getElementById("m-proj-host").value,
     pipeline: readPipelineFromEditor(),
   };
@@ -325,7 +325,7 @@ function selectProject(projectId) {
     repoEl.classList.add("hidden");
   }
   document.getElementById("active-proj-desc").textContent = proj.description || proj.workspace;
-  document.getElementById("test-cmd").value = proj.test_cmd || "uv run pytest -q";
+  document.getElementById("test-cmd").value = proj.test_cmd || "auto";
   document.getElementById("target-host").value = proj.target_host || "local";
   if (proj.pipeline && proj.pipeline.length) renderPipelineEditor(proj.pipeline);
   renderProjectsList();

@@ -49,6 +49,29 @@ def _collect_repo_snapshot(workspace: Path, max_files: int = 80) -> str:
     return f"Dosyalar:\n{tree_str}\n{agents_md}"
 
 
+def detect_test_command(workspace: Path) -> str:
+    """Proje dosyalarına bakarak uygun test/build komutunu otomatik belirler."""
+    pkg = workspace / "package.json"
+    if pkg.exists():
+        try:
+            import json
+            scripts = (json.loads(pkg.read_text(encoding="utf-8", errors="replace")) or {}).get("scripts", {})
+            if "test" in scripts and "no test specified" not in str(scripts["test"]).lower():
+                return "npm test"
+            if "build" in scripts:
+                return "npm run build"
+        except Exception:
+            pass
+        return ""
+    if (workspace / "pyproject.toml").exists() and (workspace / "tests").exists():
+        return "uv run pytest -q"
+    if (workspace / "Cargo.toml").exists():
+        return "cargo test"
+    if (workspace / "go.mod").exists():
+        return "go test ./..."
+    return ""
+
+
 def parse_plan_steps(plan_text: str, fallback_goal: str) -> List[str]:
     """Baş Ajan çıktısından sıralı adım listesini çıkarır."""
     return [item["title"] for item in parse_commander_todos(plan_text, fallback_goal)]
@@ -273,13 +296,16 @@ class PipelineEngine:
         return f"Yerel çalışma dizini hazır: {workspace}"
 
     async def _run_shell_test(self, task_id: str, workspace: Path, test_cmd: str) -> tuple[bool, str]:
-        if not test_cmd.strip():
-            return True, "Test komutu tanımlı değil; atlandı."
-        risk = check_command_safety(test_cmd)
+        effective_cmd = test_cmd.strip()
+        if not effective_cmd or effective_cmd.lower() == "auto":
+            effective_cmd = detect_test_command(workspace)
+        if not effective_cmd:
+            return True, "Bu repo için harici test paketi yok; diff & syntax kontrolüyle devam edildi."
+        risk = check_command_safety(effective_cmd)
         if not risk.allowed:
             return False, risk.reason
         proc = await asyncio.create_subprocess_shell(
-            test_cmd,
+            effective_cmd,
             cwd=str(workspace),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,

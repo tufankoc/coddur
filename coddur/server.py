@@ -33,7 +33,7 @@ class CreateProjectRequest(BaseModel):
     description: str = ""
     branch: str = "main"
     workspace: Optional[str] = None
-    test_cmd: str = "uv run pytest -q"
+    test_cmd: str = "auto"
     target_host: str = "windows_5060"  # "local" | "windows_5060"
     max_fix_cycles: int = 4
     pipeline: Optional[List[Dict[str, Any]]] = None

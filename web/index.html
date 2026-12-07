@@ -144,8 +144,8 @@
                 </select>
               </div>
               <div>
-                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Test Komutu</label>
-                <input id="test-cmd" value="uv run pytest -q" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500" />
+                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Doğrulama / Test</label>
+                <input id="test-cmd" value="auto" placeholder="auto (repodan otomatik algılar)" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500" />
               </div>
               <div class="col-span-2 flex items-end gap-2">
                 <button id="btn-send" class="flex-1 py-2 px-4 rounded-xl text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-zinc-950 transition shadow-sm shadow-sky-500/20">Gönder & Otonom Başlat</button>
@@ -302,18 +302,12 @@
           <label class="block text-xs font-medium text-zinc-300 mb-1">Açıklama <span class="text-zinc-500">(opsiyonel)</span></label>
           <textarea id="m-proj-desc" rows="2" placeholder="Projenin amacı, mimari notları veya sınırları..." class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"></textarea>
         </div>
-        <div class="grid grid-cols-2 gap-3">
-          <div>
-            <label class="block text-xs font-medium text-zinc-300 mb-1">Varsayılan Test Komutu</label>
-            <input id="m-proj-test" value="uv run pytest -q" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500" />
-          </div>
-          <div>
-            <label class="block text-xs font-medium text-zinc-300 mb-1">Hedef Makine</label>
-            <select id="m-proj-host" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500">
-              <option value="windows_5060">Windows 5060 PC</option>
-              <option value="local">Bu Makine (Local)</option>
-            </select>
-          </div>
+        <div>
+          <label class="block text-xs font-medium text-zinc-300 mb-1">Hedef Makine</label>
+          <select id="m-proj-host" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500">
+            <option value="windows_5060">Windows 5060 PC (Önerilen)</option>
+            <option value="local">Bu Makine (Local)</option>
+          </select>
         </div>
         <div class="pt-3 border-t border-white/10 flex justify-end gap-2.5">
           <button type="button" id="btn-cancel-proj-modal" class="px-4 py-2 rounded-xl text-xs font-medium text-zinc-300 hover:bg-white/5">Vazgeç</button>
@@ -323,6 +317,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>
