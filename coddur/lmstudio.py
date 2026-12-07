@@ -172,6 +172,11 @@ class LMStudioBridge:
     def ensure_model_loaded(self, model_id: str, auto_swap: bool = False) -> tuple[bool, str]:
         if not auto_swap:
             return True, "auto_vram_swap kapalı — mevcut LM Studio oturumu korunuyor."
+        # Zaten VRAM'de yüklüyse gereksiz unload/load yapma
+        inv = self.get_detailed_inventory()
+        loaded_models = [m["id"] for m in inv.get("models", []) if m.get("loaded")]
+        if any(model_id == m or model_id in m for m in loaded_models):
+            return True, f"Model zaten VRAM'de yüklü (swap atlandı): {model_id}"
         ok, msg = self.unload_model(None)
         if not ok:
             return False, msg

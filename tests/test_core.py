@@ -282,4 +282,24 @@ def test_refusal_detector_and_commander_todos_and_warroom(tmp_path: Path) -> Non
     assert listed[0]["response"] == "1. [coder] Test yaz"
 
 
+def test_group_todos_by_model_minimizes_vram_swaps() -> None:
+    from coddur.engine import group_todos_by_model
+    from coddur.pipeline import load_default_pipeline
+
+    by_role = {s.role: s for s in load_default_pipeline() if s.enabled}
+    todos = [
+        {"index": 1, "assigned_to": "coder", "title": "Dosya A yaz"},
+        {"index": 2, "assigned_to": "uncensored", "title": "Hassas modül çöz"},
+        {"index": 3, "assigned_to": "coder", "title": "Dosya B yaz"},
+        {"index": 4, "assigned_to": "uncensored", "title": "İkinci hassas adım"},
+    ]
+    grouped = group_todos_by_model(todos, by_role)
+    # 4 görev 2 model grubuna indirgenmeli (coder'ın 2 işi peş peşe, sonra uncensored'ın 2 işi peş peşe)
+    assert len(grouped) == 2
+    assert grouped[0][0] == "coder"
+    assert [t["index"] for t in grouped[0][2]] == [1, 3]
+    assert grouped[1][0] == "uncensored"
+    assert [t["index"] for t in grouped[1][2]] == [2, 4]
+
+
 

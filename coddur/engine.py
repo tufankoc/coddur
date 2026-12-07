@@ -83,6 +83,32 @@ def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, 
     return todos[:8] if todos else [{"assigned_to": "coder", "title": fallback_goal}]
 
 
+def group_todos_by_model(
+    todos: List[Dict[str, object]],
+    by_role: Dict[str, AgentStage],
+) -> List[tuple[str, str, List[Dict[str, object]]]]:
+    """TODO'ları atanan role ve model ID'sine göre gruplar.
+
+    Aynı modelin yapacağı tüm TODO'lar peş peşe tek bir batch'te toplanır;
+    böylece 8 GB VRAM'de sürekli model doldur-boşalt yapılmaz.
+    """
+    buckets: Dict[tuple[str, str], List[Dict[str, object]]] = {}
+    order: List[tuple[str, str]] = []
+    for item in todos:
+        role = str(item.get("assigned_to") or "coder").lower()
+        if role not in by_role or role in ("lead", "tester"):
+            role = "coder"
+        stage = by_role.get(role) or by_role.get("coder")
+        if not stage:
+            continue
+        key = (stage.role, stage.editor_model or stage.model)
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(item)
+    return [(role, model_id, buckets[(role, model_id)]) for role, model_id in order]
+
+
 class PipelineEngine:
     """Sıralı, 8 GB VRAM dostu, maliyet-farkındalıklı otonom ajan zinciri motoru.
 
@@ -377,7 +403,7 @@ class PipelineEngine:
                 snapshot = f"{sage_block}\n\n{snapshot}"
                 await self._log(task_id, "[sage] Önceki oturumlardan ilgili proje hafızası yüklendi.", on_log)
 
-            # 1. Araştırmacı
+            # 1. Araştırmacı (yalnızca başlangıçta 1 kez)
             uncensored_stage = by_role.get("uncensored")
             proj_id = task.get("project_id", "")
             research_notes = ""
@@ -395,137 +421,173 @@ class PipelineEngine:
                 )
                 await self._log(task_id, f"[researcher] Tamamlandı ({len(research_notes)} karakter).", on_log)
 
-            # 2. Baş Komutan (Plan / Atanmış TODO listesi)
-            todos = [{"assigned_to": "coder", "title": task["goal"]}]
-            if "lead" in by_role and task_id not in self._cancelled:
-                self.store.update_status(task_id, "running", current_stage="lead")
-                await self._log(task_id, f"[lead] Baş Komutan TODO listesi hazırlıyor ({by_role['lead'].model})...", on_log)
-                plan_text = await self._call_chat_stage(
-                    by_role["lead"],
-                    f"Ana Hedef:\n{task['goal']}\n\nAraştırmacı Bulguları:\n{research_notes or snapshot}",
-                    call_counts,
-                    task_id=task_id,
-                    project_id=proj_id,
-                    uncensored_fallback=uncensored_stage,
-                    on_log=on_log,
-                )
-                todos = parse_commander_todos(plan_text, task["goal"])
-
-            steps_state = [
-                {
-                    "index": i + 1,
-                    "title": t["title"],
-                    "assigned_to": t["assigned_to"],
-                    "status": "pending",
-                    "attempts": 0,
-                }
-                for i, t in enumerate(todos)
-            ]
-            self.store.set_steps(task_id, steps_state)
-            await self._log(task_id, f"[lead] {len(steps_state)} TODO adımı atandı.", on_log)
-
-            # 3. Sıralı Uygulama + Test + Hata Yönetimi + Opsiyonel Pahalı API Escalation
             coder = by_role.get("coder")
-            fixer = by_role.get("fixer")
+            tester_stage = by_role.get("tester")
             advisor = by_role.get("advisor")
-
             if not coder:
                 raise RuntimeError("Zincirde aktif `coder` aşaması bulunamadı.")
 
-            for step in steps_state:
+            # 2. Tur Bazlı Baş Komutan -> Model Bazlı Toplu TODO -> Toplu Test & Rapor Döngüsü
+            max_cycles = max(2, max_fix_cycles + 2)
+            loop_guard = RepetitionGuard(max_consecutive=3)
+            last_report = research_notes or snapshot
+            consecutive_failures = 0
+            all_completed_titles: List[str] = []
+
+            for cycle in range(1, max_cycles + 1):
                 if task_id in self._cancelled:
                     return "stopped"
 
-                step["status"] = "running"
-                self.store.set_steps(task_id, steps_state)
-                instruction = f"Ana Hedef: {task['goal']}\nSıradaki Adım ({step['index']}/{len(steps_state)}): {step['title']}"
-                consecutive_failures = 0
-                passed = False
-                loop_guard = RepetitionGuard(max_consecutive=3)
+                # Faz A: Baş Komutan mevcut duruma/rapora göre bu turun TODO listesini çıkarır
+                todos = [{"assigned_to": "coder", "title": task["goal"]}]
+                if "lead" in by_role:
+                    self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:lead")
+                    await self._log(
+                        task_id,
+                        f"[tur {cycle}/{max_cycles} • lead] Baş Komutan TODO dağıtıyor ({by_role['lead'].model})...",
+                        on_log,
+                    )
+                    lead_prompt = (
+                        f"Tur: {cycle}/{max_cycles}\n"
+                        f"Ana Hedef:\n{task['goal']}\n\n"
+                        f"Güncel Durum / Önceki Tur Raporu:\n{last_report}\n\n"
+                        "Not: Bir kerede mükemmel olmak zorunda değil; bu turda çözülecek net TODO'ları `[coder]` / `[uncensored]` şeklinde listele. "
+                        "Eğer hedef tamamen bitti ve tüm testler geçtiyse sadece `ALL_DONE` yaz."
+                    )
+                    plan_text = await self._call_chat_stage(
+                        by_role["lead"],
+                        lead_prompt,
+                        call_counts,
+                        task_id=task_id,
+                        project_id=proj_id,
+                        uncensored_fallback=uncensored_stage,
+                        on_log=on_log,
+                    )
+                    if "ALL_DONE" in plan_text.upper() and cycle > 1 and consecutive_failures == 0:
+                        await self._log(task_id, f"[tur {cycle}] Baş Komutan tüm işlerin tamamlandığını onayladı (ALL_DONE).", on_log)
+                        break
+                    todos = parse_commander_todos(plan_text, task["goal"])
 
-                for attempt in range(1, max_fix_cycles + 2):
+                steps_state: List[Dict[str, object]] = [
+                    {
+                        "index": i + 1,
+                        "title": t["title"],
+                        "assigned_to": t["assigned_to"],
+                        "status": "pending",
+                        "attempts": cycle,
+                    }
+                    for i, t in enumerate(todos)
+                ]
+                self.store.set_steps(task_id, steps_state)
+                await self._log(task_id, f"[tur {cycle}] {len(steps_state)} TODO adımı model bazlı gruplandı.", on_log)
+
+                # Faz B: Model Bazlı Toplu Yürütme (bir model kendi tüm TODO'larını bitirmeden diğerine geçilmez!)
+                grouped = group_todos_by_model(steps_state, by_role)
+                for role_name, model_id, batch_items in grouped:
                     if task_id in self._cancelled:
                         return "stopped"
-                    step["attempts"] = attempt
-                    self.store.set_steps(task_id, steps_state)
+                    stage_obj = by_role.get(role_name) or coder
+                    self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:{role_name}")
+                    await self._log(
+                        task_id,
+                        f"[tur {cycle} • batch:{role_name}] Model ({model_id}) tek seferde {len(batch_items)} TODO işliyor (swap minimize).",
+                        on_log,
+                    )
 
-                    self.store.update_status(task_id, "running", current_stage=f"coder:{step['index']}")
-                    await self._log(task_id, f"[coder] Adım {step['index']} deneme {attempt}: {step['title']}", on_log)
-                    await self._run_coder_step(task_id, run_dir, coder, instruction, test_cmd, on_log)
-
-                    self.store.update_status(task_id, "running", current_stage=f"tester:{step['index']}")
-                    ok, test_out = await self._run_shell_test(task_id, run_dir, test_cmd)
-                    await self._log(task_id, f"[tester] Sonuç: {'PASS' if ok else 'FAIL'}", on_log)
-
-                    if ok:
-                        findings = review_workspace_diff(run_dir)
-                        high_findings = [f for f in findings if f.severity == "high"]
-                        if high_findings:
-                            ok = False
-                            test_out = "Chimera Diff İnceleme Engeli:\n" + "\n".join(f.message for f in high_findings)
-                            await self._log(task_id, f"[diff-review] {test_out}", on_log)
+                    for step in batch_items:
+                        if task_id in self._cancelled:
+                            return "stopped"
+                        step["status"] = "running"
+                        self.store.set_steps(task_id, steps_state)
+                        instruction = (
+                            f"Tur {cycle} — Ana Hedef: {task['goal']}\n"
+                            f"Uygulanacak TODO ({step['index']}/{len(steps_state)}): {step['title']}"
+                        )
+                        if role_name == "coder":
+                            # Ara adımlarda test çalıştırmıyoruz (test_cmd=""); test en son toplu koşacak!
+                            await self._run_coder_step(task_id, run_dir, stage_obj, instruction, "", on_log)
                         else:
-                            passed = True
-                            break
+                            # uncensored / researcher vb. sohbet tabanlı uzman ajanlar
+                            await self._call_chat_stage(
+                                stage_obj,
+                                instruction,
+                                call_counts,
+                                task_id=task_id,
+                                project_id=proj_id,
+                                uncensored_fallback=uncensored_stage,
+                                on_log=on_log,
+                            )
+                        step["status"] = "done"
+                        all_completed_titles.append(str(step["title"]))
+                        self.store.set_steps(task_id, steps_state)
 
-                    consecutive_failures += 1
-                    loop_res = loop_guard.observe(f"step:{step['index']}", test_out)
-                    if loop_res.action == "cut":
-                        await self._log(task_id, f"[loop-guard] Kısır döngü kesildi: {loop_res.reason}", on_log)
-                        self.memory.remember(project_key, "loop-cut", step["title"], f"{loop_res.reason}\n{test_out[:600]}")
-                        break
-                    steer_note = f"\nDİKKAT: {loop_res.reason}" if loop_res.action == "steer" else ""
+                # Faz C: En Son Toplu Test + Diff İnceleme + Raporlama
+                self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:tester")
+                ok, test_out = await self._run_shell_test(task_id, run_dir, test_cmd)
+                findings = review_workspace_diff(run_dir)
+                high_findings = [f for f in findings if f.severity == "high"]
+                if ok and high_findings:
+                    ok = False
+                    test_out = "Chimera Diff İnceleme Engeli:\n" + "\n".join(f.message for f in high_findings)
 
-                    # Yüksek maliyetli dış danışman SADECE yerel modeller üst üste takıldığında çağrılır
-                    if (
-                        advisor
-                        and consecutive_failures >= advisor.escalate_after_failures
-                        and call_counts.get(advisor.role, 0) < advisor.max_calls_per_run
-                    ):
-                        self.store.update_status(task_id, "running", current_stage=f"advisor:{step['index']}")
-                        await self._log(task_id, "[advisor] Yerel ajanlar kilitlendi — üst danışmana tek seferlik başvuruluyor...", on_log)
-                        advice = await self._call_chat_stage(
-                            advisor,
-                            f"Hedef: {task['goal']}\nTakılan Adım: {step['title']}\nTest Hatası:\n{test_out}",
-                            call_counts,
-                            task_id=task_id,
-                            project_id=proj_id,
-                            uncensored_fallback=uncensored_stage,
-                            on_log=on_log,
-                        )
-                        instruction = f"Üst Danışman Çözümü:\n{advice}\n\nBunu uygula ve testleri geçir.{steer_note}"
-                    elif fixer and attempt <= max_fix_cycles:
-                        self.store.update_status(task_id, "running", current_stage=f"fixer:{step['index']}")
-                        await self._log(task_id, f"[fixer] Hata analiz ediliyor ({fixer.model})...", on_log)
-                        fix_plan = await self._call_chat_stage(
-                            fixer,
-                            f"Adım: {step['title']}\nTest Komutu: {test_cmd}\nHata Çıktısı:\n{test_out}",
-                            call_counts,
-                            task_id=task_id,
-                            project_id=proj_id,
-                            uncensored_fallback=uncensored_stage,
-                            on_log=on_log,
-                        )
-                        instruction = f"Test hatası düzeltmesi:\n{fix_plan}{steer_note}"
-                    else:
-                        instruction = f"Test başarısız oldu, şu hatayı düzelt:\n{test_out[-1500:]}{steer_note}"
+                await self._log(task_id, f"[tur {cycle} • tester] Toplu Test Sonucu: {'PASS' if ok else 'FAIL'}", on_log)
 
-                step["status"] = "done" if passed else "failed"
-                self.store.set_steps(task_id, steps_state)
-                if not passed:
-                    self.store.update_status(task_id, "failed", current_stage=f"failed:{step['index']}")
-                    await self._log(task_id, f"[engine] Adım {step['index']} geçemedi; zincir durduruldu.", on_log)
+                if ok:
+                    consecutive_failures = 0
+                    self.memory.remember(
+                        project_key,
+                        "completed-goal",
+                        task["goal"][:120],
+                        f"Tur {cycle} sonunda testler geçti. Tamamlanan: {', '.join(all_completed_titles[-10:])}",
+                    )
+                    self.store.update_status(task_id, "completed", current_stage="done")
+                    await self._log(task_id, f"[engine] Tur {cycle} sonunda tüm testler geçti ve diff temiz.", on_log)
+                    return "completed"
+
+                consecutive_failures += 1
+                loop_res = loop_guard.observe(f"cycle-test", test_out)
+                if loop_res.action == "cut":
+                    await self._log(task_id, f"[loop-guard] Kısır döngü kesildi: {loop_res.reason}", on_log)
+                    self.memory.remember(project_key, "loop-cut", task["goal"][:100], f"{loop_res.reason}\n{test_out[:600]}")
+                    self.store.update_status(task_id, "failed", current_stage="loop-cut")
                     return "failed"
 
-            self.memory.remember(
-                project_key,
-                "completed-goal",
-                task["goal"][:120],
-                f"Tamamlanan adımlar: {', '.join(s['title'] for s in steps_state)}",
-            )
-            self.store.update_status(task_id, "completed", current_stage="done")
-            await self._log(task_id, "[engine] Tüm adımlar tamamlandı, diff incelemesi ve testler geçti.", on_log)
-            return "completed"
+                # Tester raporu (veya kilitlenmede tek seferlik Üst Danışman) -> bir sonraki turda Baş Komutan'a gidecek!
+                if (
+                    advisor
+                    and consecutive_failures >= advisor.escalate_after_failures
+                    and call_counts.get(advisor.role, 0) < advisor.max_calls_per_run
+                ):
+                    self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:advisor")
+                    await self._log(task_id, "[advisor] Yerel turlar kilitlendi — üst danışmana tek seferlik soruluyor...", on_log)
+                    last_report = await self._call_chat_stage(
+                        advisor,
+                        f"Hedef: {task['goal']}\nTur {cycle} Test Hatası:\n{test_out}",
+                        call_counts,
+                        task_id=task_id,
+                        project_id=proj_id,
+                        uncensored_fallback=uncensored_stage,
+                        on_log=on_log,
+                    )
+                elif tester_stage:
+                    last_report = await self._call_chat_stage(
+                        tester_stage,
+                        f"Tur {cycle} toplu test çıktısını özetle ve Baş Komutan için kalan hataları listele:\n{test_out}",
+                        call_counts,
+                        task_id=task_id,
+                        project_id=proj_id,
+                        uncensored_fallback=uncensored_stage,
+                        on_log=on_log,
+                    )
+                else:
+                    last_report = f"Tur {cycle} test çıktısı (FAIL):\n{test_out[-2000:]}"
+
+                if loop_res.action == "steer":
+                    last_report = f"UYARI: {loop_res.reason}\n\n{last_report}"
+
+            self.store.update_status(task_id, "failed", current_stage="max-cycles")
+            await self._log(task_id, f"[engine] {max_cycles} tur tamamlandı ancak testler henüz geçmedi.", on_log)
+            return "failed"
         except Exception as exc:
             self.store.update_status(task_id, "failed", current_stage="error")
             await self._log(task_id, f"[engine] HATA: {exc}", on_log)
