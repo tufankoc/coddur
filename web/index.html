@@ -34,7 +34,7 @@
 <body class="h-full overflow-hidden bg-zinc-950 text-zinc-100 antialiased selection:bg-indigo-500/30">
   <div class="flex h-full">
     <!-- SOL SIDEBAR (Tailwind UI Dark Application Shell) -->
-    <aside class="hidden md:flex md:w-72 flex-col bg-zinc-900/90 border-r border-white/10 shrink-0">
+    <aside id="sidebar" class="hidden md:flex md:w-72 flex-col bg-zinc-900/95 border-r border-white/10 shrink-0 fixed md:static inset-y-0 left-0 z-40 w-72">
       <!-- Marka & Sürüm -->
       <div class="h-16 px-5 flex items-center justify-between border-b border-white/10">
         <div class="flex items-center gap-3">
@@ -108,12 +108,15 @@
     <div class="flex-1 flex flex-col min-w-0">
       <!-- Üst Sticky Topbar -->
       <header class="h-16 px-5 flex items-center justify-between gap-4 bg-zinc-950/80 backdrop-blur-md border-b border-white/10 shrink-0">
-        <div class="min-w-0">
+        <div class="min-w-0 flex items-center gap-3">
+          <button id="btn-toggle-sidebar" title="Menü" class="md:hidden p-2 rounded-lg bg-zinc-900 border border-white/10 text-zinc-300 hover:text-white">☰</button>
+          <div class="min-w-0">
           <div class="flex items-center gap-2.5">
             <h1 id="active-proj-name" class="text-sm font-semibold text-white truncate">Proje Seçilmedi</h1>
             <a id="active-proj-repo" href="#" target="_blank" class="hidden text-xs font-mono text-sky-400 hover:underline truncate max-w-xs"></a>
           </div>
           <p id="active-proj-desc" class="text-xs text-zinc-400 truncate">Sol menüden bir proje seçin veya "+ Yeni Proje" ile GitHub reposu ekleyin.</p>
+          </div>
         </div>
         <div class="flex items-center gap-2 shrink-0">
           <span id="win-pill" class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-zinc-900 border border-white/10 text-zinc-400">5060 kontrol...</span>
@@ -287,12 +290,13 @@
       </div>
       <form id="proj-form" class="p-6 space-y-4">
         <div>
-          <label class="block text-xs font-medium text-zinc-300 mb-1">Proje Adı <span class="text-red-400">*</span></label>
-          <input id="m-proj-name" required placeholder="Örn: Coddur, BorsaBot, MobilApp" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-500" />
+          <label class="block text-xs font-medium text-zinc-300 mb-1">GitHub Repo Linki <span class="text-red-400">*</span></label>
+          <input id="m-proj-repo" required placeholder="https://github.com/tufankoc/coddur" class="w-full rounded-xl bg-zinc-950 border border-indigo-500/50 px-3.5 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-indigo-400" />
+          <p class="text-[11px] text-zinc-500 mt-1">Linki yapıştırınca proje adı otomatik dolar; tüm ajan süreci bu repo üzerinden ilerler.</p>
         </div>
         <div>
-          <label class="block text-xs font-medium text-zinc-300 mb-1">GitHub Repo Linki <span class="text-red-400">*</span></label>
-          <input id="m-proj-repo" required placeholder="https://github.com/tufankoc/..." class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-sm font-mono text-white focus:outline-none focus:border-indigo-500" />
+          <label class="block text-xs font-medium text-zinc-300 mb-1">Proje Adı <span class="text-zinc-500">(otomatik dolar, değiştirebilirsin)</span></label>
+          <input id="m-proj-name" placeholder="Örn: coddur" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-500" />
         </div>
         <div>
           <label class="block text-xs font-medium text-zinc-300 mb-1">Açıklama <span class="text-zinc-500">(opsiyonel)</span></label>
@@ -313,12 +317,12 @@
         </div>
         <div class="pt-3 border-t border-white/10 flex justify-end gap-2.5">
           <button type="button" id="btn-cancel-proj-modal" class="px-4 py-2 rounded-xl text-xs font-medium text-zinc-300 hover:bg-white/5">Vazgeç</button>
-          <button type="submit" class="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm">Projeyi Oluştur</button>
+          <button type="submit" class="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm">Projeyi Ekle</button>
         </div>
       </form>
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

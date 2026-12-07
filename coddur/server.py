@@ -28,13 +28,13 @@ WEB_DIR = ROOT_DIR / "web"
 
 
 class CreateProjectRequest(BaseModel):
-    name: str = Field(..., min_length=1)
-    description: str = ""
     repo_url: str = Field(..., min_length=4)
+    name: str = ""
+    description: str = ""
     branch: str = "main"
     workspace: Optional[str] = None
-    test_cmd: str = "pytest -q"
-    target_host: str = "local"  # "local" | "windows_5060"
+    test_cmd: str = "uv run pytest -q"
+    target_host: str = "windows_5060"  # "local" | "windows_5060"
     max_fix_cycles: int = 4
     pipeline: Optional[List[Dict[str, Any]]] = None
 
@@ -82,6 +82,13 @@ def create_app() -> FastAPI:
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+    @app.middleware("http")
+    async def no_cache_ui(request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        return response
 
     async def broadcast(task_id: str, line: str) -> None:
         dead: List[WebSocket] = []
@@ -230,13 +237,17 @@ def create_app() -> FastAPI:
 
     @app.post("/api/projects")
     async def create_project(req: CreateProjectRequest) -> dict:
-        slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in req.name.lower()).strip("-") or "proje"
+        inferred_name = req.name.strip()
+        if not inferred_name:
+            tail = req.repo_url.strip().rstrip("/").split("/")[-1]
+            inferred_name = tail[:-4] if tail.endswith(".git") else (tail or "proje")
+        slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in inferred_name.lower()).strip("-") or "proje"
         workspace = req.workspace or str(DEFAULT_WORKSPACES_DIR / slug)
         merged = [s.model_dump() for s in merge_pipeline_with_defaults(req.pipeline)]
         return store.create_project(
-            name=req.name,
+            name=inferred_name,
             description=req.description,
-            repo_url=req.repo_url,
+            repo_url=req.repo_url.strip(),
             branch=req.branch,
             workspace=workspace,
             test_cmd=req.test_cmd,

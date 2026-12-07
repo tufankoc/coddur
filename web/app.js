@@ -5,13 +5,25 @@ let currentPipeline = [];
 let projectsCache = [];
 let availableModels = [];
 
-async function fetchJSON(url, opts = {}) {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
-    ...opts,
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+async function fetchJSON(url, opts = {}, timeoutMs = 8000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      signal: ctrl.signal,
+      ...opts,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function on(id, evt, fn) {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener(evt, fn);
 }
 
 function escapeHtml(str) {
@@ -52,25 +64,40 @@ document.querySelectorAll(".subtab-btn").forEach((btn) => {
   });
 });
 
-// --- Modal Yönetimi ---
+// --- Modal & Sidebar Yönetimi ---
 function openProjModal() {
   document.getElementById("proj-modal").classList.remove("hidden");
-  document.getElementById("m-proj-name").focus();
+  document.getElementById("m-proj-repo").focus();
 }
 function closeProjModal() {
   document.getElementById("proj-modal").classList.add("hidden");
 }
-document.getElementById("btn-open-proj-modal").addEventListener("click", openProjModal);
-document.getElementById("btn-open-proj-modal-top").addEventListener("click", openProjModal);
-document.getElementById("btn-close-proj-modal").addEventListener("click", closeProjModal);
-document.getElementById("btn-cancel-proj-modal").addEventListener("click", closeProjModal);
-document.getElementById("proj-modal-backdrop").addEventListener("click", closeProjModal);
+on("btn-toggle-sidebar", "click", () => {
+  const sb = document.getElementById("sidebar");
+  sb.classList.toggle("hidden");
+  sb.classList.toggle("flex");
+});
+on("m-proj-repo", "input", (ev) => {
+  const nameInput = document.getElementById("m-proj-name");
+  if (nameInput.dataset.edited === "1") return;
+  const raw = ev.target.value.trim().replace(/\/+$/, "");
+  const last = raw.split("/").pop() || "";
+  nameInput.value = last.replace(/\.git$/i, "");
+});
+on("m-proj-name", "input", (ev) => {
+  ev.target.dataset.edited = ev.target.value.trim() ? "1" : "";
+});
+on("btn-open-proj-modal", "click", openProjModal);
+on("btn-open-proj-modal-top", "click", openProjModal);
+on("btn-close-proj-modal", "click", closeProjModal);
+on("btn-cancel-proj-modal", "click", closeProjModal);
+on("proj-modal-backdrop", "click", closeProjModal);
 
-document.getElementById("proj-form").addEventListener("submit", async (ev) => {
+on("proj-form", "submit", async (ev) => {
   ev.preventDefault();
   const payload = {
-    name: document.getElementById("m-proj-name").value.trim(),
     repo_url: document.getElementById("m-proj-repo").value.trim(),
+    name: document.getElementById("m-proj-name").value.trim(),
     description: document.getElementById("m-proj-desc").value.trim(),
     test_cmd: document.getElementById("m-proj-test").value.trim() || "uv run pytest -q",
     target_host: document.getElementById("m-proj-host").value,
@@ -78,6 +105,7 @@ document.getElementById("proj-form").addEventListener("submit", async (ev) => {
   };
   const created = await fetchJSON("/api/projects", { method: "POST", body: JSON.stringify(payload) });
   document.getElementById("proj-form").reset();
+  document.getElementById("m-proj-name").dataset.edited = "";
   closeProjModal();
   await loadProjects();
   selectProject(created.id);
@@ -560,15 +588,24 @@ document.getElementById("btn-advisor").addEventListener("click", async () => {
 });
 
 async function init() {
-  const { pipeline } = await fetchJSON("/api/pipeline/defaults");
-  currentPipeline = pipeline;
-  await Promise.all([loadHealth(), loadWindowsStatus(), loadLMInventory(), loadProjects(), loadTasks(), loadWarRoomMessages()]);
-  renderPipelineEditor(currentPipeline);
+  try {
+    const { pipeline } = await fetchJSON("/api/pipeline/defaults");
+    currentPipeline = pipeline;
+  } catch (e) {
+    console.error("defaults err:", e);
+  }
+  await Promise.allSettled([
+    loadHealth(),
+    loadProjects(),
+    loadTasks(),
+    loadWarRoomMessages(),
+    loadWindowsStatus(),
+    loadLMInventory(),
+  ]);
+  if (currentPipeline.length) renderPipelineEditor(currentPipeline);
   setInterval(() => {
     if (document.visibilityState === "visible") {
-      loadTasks();
-      loadLMInventory();
-      if (activeTaskId) loadWarRoomMessages();
+      Promise.allSettled([loadTasks(), loadLMInventory(), activeTaskId ? loadWarRoomMessages() : Promise.resolve()]);
     }
   }, 8000);
 }
