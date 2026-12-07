@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.aider*
+!.aider.conf.yml
+!.aider.model.metadata.json
+data/
+workspaces/
+.env
+.DS_Store
+*.db
+*.db-wal
+*.db-shm

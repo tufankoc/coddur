@@ -1,0 +1,24 @@
+# Coddur — Varsayılan Aider + LM Studio Yerel Konfigürasyonu
+# Windows 5060 PC üzerindeki LM Studio OpenAI-uyumlu API'ye bağlanır.
+
+openai-api-base: http://127.0.0.1:1234/v1
+openai-api-key: lm-studio
+
+# Ağır Beyin (Architect) + Hızlı Eller (Editor)
+architect: true
+model: openai/qwen3.8-27b-heretic-abliterated-uncensored
+editor-model: openai/qwen2.5-coder-14b-instruct
+weak-model: openai/qwen/qwen3-4b-2507
+
+# Model metadata dosyası (context window & cost=0)
+model-metadata-file: .aider.model.metadata.json
+
+# Otonom çalışma & Git güvenliği
+auto-commits: true
+dirty-commits: true
+auto-test: true
+stream: true
+pretty: true
+check-update: false
+analytics: false
+show-model-warnings: false

@@ -1,0 +1,56 @@
+# Coddur Model Profilleri (RTX 5060 8 GB VRAM + LM Studio)
+
+default_profile: hybrid_27b_14b
+
+lmstudio:
+  base_url: "http://127.0.0.1:1234/v1"
+  api_key: "lm-studio"
+  # 8 GB VRAM'de çalışan diğer servislerle (ör. reels worker) çakışmamak için
+  # otomatik unload/load varsayılan olarak kapalıdır; gerektiğinde açılabilir.
+  auto_vram_swap: false
+
+profiles:
+  hybrid_27b_14b:
+    label: "Ağır Beyin (27B) + Hızlı Eller (14B)"
+    description: "Ana düşünce ve mimari için Qwen3.8-27B, kodlama için Qwen2.5-Coder-14B, özet/yardımcı için Qwen3-4B."
+    architect_mode: true
+    architect_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+    editor_model: "qwen2.5-coder-14b-instruct"
+    weak_model: "qwen/qwen3-4b-2507"
+    max_iterations: 5
+
+  hybrid_27b_mtp:
+    label: "Ağır Beyin (27B MTP) + Kodlayıcı (14B)"
+    description: "Alternatif 27B MTP düşünce modeli + Qwen2.5-Coder-14B."
+    architect_mode: true
+    architect_model: "qwen3.8-27b-uncensored-hauhaucs-aggressive-mtp"
+    editor_model: "qwen2.5-coder-14b-instruct"
+    weak_model: "qwen/qwen3-4b-2507"
+    max_iterations: 5
+
+  fast_8gb:
+    label: "Tam 8 GB VRAM Hızlı Mod (R1-8B + Coder-3B)"
+    description: "RAM offload olmadan %100 GPU hızında seri planla-kodla-test döngüsü."
+    architect_mode: true
+    architect_model: "deepseek/deepseek-r1-0528-qwen3-8b"
+    editor_model: "qwen2.5-coder-3b-instruct@q8_0"
+    weak_model: "qwen/qwen3-4b-2507"
+    max_iterations: 8
+
+  gemma_12b_coder:
+    label: "Gemma 4 12B Mimar + Coder 14B"
+    description: "Gemma-4-12B-QAT ile mimari/eleştiri, Qwen2.5-Coder-14B ile uygulama."
+    architect_mode: true
+    architect_model: "google/gemma-4-12b-qat"
+    editor_model: "qwen2.5-coder-14b-instruct"
+    weak_model: "qwen/qwen3-4b-2507"
+    max_iterations: 6
+
+  single_coder_14b:
+    label: "Tekil Kodlayıcı (Qwen2.5-Coder-14B)"
+    description: "Model swap yapmadan tek kodlayıcı ile hızlı iterasyon."
+    architect_mode: false
+    architect_model: "qwen2.5-coder-14b-instruct"
+    editor_model: "qwen2.5-coder-14b-instruct"
+    weak_model: "qwen/qwen3-4b-2507"
+    max_iterations: 6
