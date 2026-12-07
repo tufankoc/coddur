@@ -57,17 +57,30 @@ def parse_plan_steps(plan_text: str, fallback_goal: str) -> List[str]:
 def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, str]]:
     """Baş Komutan çıktısından `[rol] görev` formatında atanmış TODO listesi çıkarır."""
     todos: List[Dict[str, str]] = []
+    current_role = "coder"
     for line in plan_text.splitlines():
         cleaned = line.strip()
         if not cleaned:
             continue
-        m = re.match(r"^(?:\d+[\.\)]\s*|[-*]\s+)(?:\[([a-zA-Z0-9_-]+)\]\s*)?(.+)$", cleaned)
+        # Sadece rol başlığı içeren satırları (örn: "3. **[coder]**") rol değiştirici olarak işle
+        header_only = re.match(
+            r"^(?:\d+[\.\)]\s*|[-*]\s+)?\*{0,2}\[([a-zA-Z0-9_-]+)\]\*{0,2}(?:\s*\([^)]*\))?:?\s*$",
+            cleaned,
+        )
+        if header_only:
+            current_role = header_only.group(1).lower()
+            continue
+
+        m = re.match(
+            r"^(?:\d+[\.\)]\s*|[-*]\s+)(?:\*{0,2}\[([a-zA-Z0-9_-]+)\]\*{0,2}\s*)?(.+)$",
+            cleaned,
+        )
         if m:
-            assigned = (m.group(1) or "coder").lower()
-            title = m.group(2).strip()
-            if len(title) >= 4:
+            assigned = (m.group(1) or current_role).lower()
+            title = m.group(2).strip().strip("*")
+            if len(title) >= 6 and not title.startswith("```"):
                 todos.append({"assigned_to": assigned, "title": title})
-    return todos[:12] if todos else [{"assigned_to": "coder", "title": fallback_goal}]
+    return todos[:8] if todos else [{"assigned_to": "coder", "title": fallback_goal}]
 
 
 class PipelineEngine:

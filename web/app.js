@@ -3,7 +3,7 @@ let activeProjectId = "";
 let activeSocket = null;
 let currentPipeline = [];
 let projectsCache = [];
-let pollTimer = null;
+let availableModels = [];
 
 async function fetchJSON(url, opts = {}) {
   const res = await fetch(url, {
@@ -21,31 +21,77 @@ function escapeHtml(str) {
     .replace(/>/g, "&gt;");
 }
 
-// Sekme geçişleri
-document.querySelectorAll(".tab").forEach((btn) => {
+// --- Ana Görünüm Geçişleri ---
+document.querySelectorAll(".nav-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    const target = btn.dataset.tab;
-    ["warroom", "todos", "logs"].forEach((name) => {
-      document.getElementById(`pane-${name}`).style.display = name === target ? "block" : "none";
+    const view = btn.dataset.view;
+    document.querySelectorAll(".nav-btn").forEach((b) => {
+      b.classList.remove("bg-white/10", "text-white");
+      b.classList.add("text-zinc-400");
     });
+    btn.classList.add("bg-white/10", "text-white");
+    btn.classList.remove("text-zinc-400");
+    document.querySelectorAll(".view-pane").forEach((p) => p.classList.add("hidden"));
+    document.getElementById(`view-${view}`).classList.remove("hidden");
+    if (view === "lmstudio") loadLMInventory();
   });
 });
 
+// --- Alt Sekmeler (War Room / Canlı Log) ---
+document.querySelectorAll(".subtab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const sub = btn.dataset.subtab;
+    document.querySelectorAll(".subtab-btn").forEach((b) => {
+      b.classList.remove("bg-white/10", "text-white");
+      b.classList.add("text-zinc-400");
+    });
+    btn.classList.add("bg-white/10", "text-white");
+    btn.classList.remove("text-zinc-400");
+    document.getElementById("subpane-warroom").classList.toggle("hidden", sub !== "warroom");
+    document.getElementById("subpane-logs").classList.toggle("hidden", sub !== "logs");
+  });
+});
+
+// --- Modal Yönetimi ---
+function openProjModal() {
+  document.getElementById("proj-modal").classList.remove("hidden");
+  document.getElementById("m-proj-name").focus();
+}
+function closeProjModal() {
+  document.getElementById("proj-modal").classList.add("hidden");
+}
+document.getElementById("btn-open-proj-modal").addEventListener("click", openProjModal);
+document.getElementById("btn-open-proj-modal-top").addEventListener("click", openProjModal);
+document.getElementById("btn-close-proj-modal").addEventListener("click", closeProjModal);
+document.getElementById("btn-cancel-proj-modal").addEventListener("click", closeProjModal);
+document.getElementById("proj-modal-backdrop").addEventListener("click", closeProjModal);
+
+document.getElementById("proj-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const payload = {
+    name: document.getElementById("m-proj-name").value.trim(),
+    repo_url: document.getElementById("m-proj-repo").value.trim(),
+    description: document.getElementById("m-proj-desc").value.trim(),
+    test_cmd: document.getElementById("m-proj-test").value.trim() || "uv run pytest -q",
+    target_host: document.getElementById("m-proj-host").value,
+    pipeline: readPipelineFromEditor(),
+  };
+  const created = await fetchJSON("/api/projects", { method: "POST", body: JSON.stringify(payload) });
+  document.getElementById("proj-form").reset();
+  closeProjModal();
+  await loadProjects();
+  selectProject(created.id);
+});
+
+// --- Sağlık, Windows 5060 & LM Studio Canlı Envanter ---
 async function loadHealth() {
-  const pill = document.getElementById("health-pill");
-  const ver = document.getElementById("version-meta");
   try {
     const h = await fetchJSON("/api/health");
-    const lm = h.lmstudio.online ? `LM Studio OK (${h.lmstudio.models_count})` : "LM Studio Kapalı";
-    const ai = h.aider_bin ? "Aider OK" : "Aider Yok";
-    pill.textContent = `${lm} • ${ai}`;
-    pill.className = "pill " + (h.lmstudio.online && h.aider_bin ? "ok" : "warn");
-    if (h.version) ver.textContent = `commit ${h.version.commit} • ${h.version.branch}`;
+    if (h.version) {
+      document.getElementById("version-meta").textContent = `${h.version.commit} • ${h.version.branch}`;
+    }
   } catch {
-    pill.textContent = "Sunucu Kapalı";
-    pill.className = "pill err";
+    document.getElementById("version-meta").textContent = "bağlantı yok";
   }
 }
 
@@ -54,162 +100,340 @@ async function loadWindowsStatus() {
   try {
     const w = await fetchJSON("/api/remote/windows/status");
     if (!w.reachable) {
-      pill.textContent = "5060: Erişilemiyor";
-      pill.className = "pill err";
+      pill.textContent = "5060: Kapalı / Erişilemiyor";
+      pill.className = "hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-red-500/10 border border-red-500/30 text-red-300";
       return;
     }
-    const lm = w.lmstudio_online ? "LMS OK" : "LMS Kapalı";
-    const cd = w.coddur_online ? "Coddur OK" : "Coddur Kapalı";
-    pill.textContent = `5060 Açık • ${lm} • ${cd}`;
-    pill.className = "pill " + (w.lmstudio_online && w.coddur_online ? "ok" : "warn");
+    const ok = w.lmstudio_online && w.coddur_online;
+    pill.textContent = `5060 Açık • LMS ${w.lmstudio_online ? "OK" : "Kapalı"} • Coddur ${w.coddur_online ? "OK" : "Kapalı"}`;
+    pill.className = ok
+      ? "hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-500/10 border border-emerald-500/30 text-emerald-300"
+      : "hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-500/10 border border-amber-500/30 text-amber-300";
   } catch {
-    pill.textContent = "5060: Kontrol Hatası";
-    pill.className = "pill err";
+    pill.textContent = "5060: Hata";
   }
 }
 
+async function loadLMInventory() {
+  try {
+    const inv = await fetchJSON("/api/lmstudio/inventory");
+    availableModels = (inv.models || []).map((m) => m.id);
+
+    const badge = document.getElementById("nav-lms-badge");
+    badge.textContent = inv.online ? `${inv.loaded_count}/${inv.models.length}` : "OFF";
+    badge.className = inv.online
+      ? "text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300"
+      : "text-[10px] font-mono px-1.5 py-0.5 rounded bg-red-500/15 text-red-300";
+
+    const gpu = inv.gpu || {};
+    const dot = document.getElementById("gpu-dot");
+    if (gpu.available) {
+      dot.className = "h-2 w-2 rounded-full bg-emerald-400";
+      document.getElementById("sidebar-vram-text").textContent = `${gpu.vram_used_mib} / ${gpu.vram_total_mib} MiB`;
+      document.getElementById("sidebar-vram-bar").style.width = `${gpu.vram_pct}%`;
+      document.getElementById("kpi-gpu-name").textContent = gpu.name;
+      document.getElementById("kpi-vram").textContent = `${gpu.vram_used_mib} / ${gpu.vram_total_mib} MiB (${gpu.vram_pct}%)`;
+      document.getElementById("kpi-vram-bar").style.width = `${gpu.vram_pct}%`;
+      document.getElementById("kpi-util").textContent = `%${gpu.gpu_util_pct}`;
+      document.getElementById("kpi-temp").textContent = `${gpu.temp_c}°C`;
+    } else {
+      dot.className = "h-2 w-2 rounded-full bg-zinc-600";
+      document.getElementById("sidebar-vram-text").textContent = inv.online ? "GPU bilgisi yok" : "Kapalı";
+      document.getElementById("kpi-gpu-name").textContent = "GPU algılanamadı";
+    }
+
+    document.getElementById("lms-source-meta").textContent = `Kaynak: ${inv.source === "windows_5060" ? "Windows 5060 PC (Canlı Proxy)" : "Yerel Makine"} • ${inv.base_url}`;
+    document.getElementById("kpi-lms-status").textContent = inv.online ? "LM Studio API Çevrimiçi" : `Kapalı (${inv.error || "erişilemedi"})`;
+    document.getElementById("kpi-models-count").textContent = `${inv.loaded_count} yüklü / ${inv.models.length} disk`;
+    document.getElementById("kpi-lms-url").textContent = inv.base_url;
+    document.getElementById("toggle-autoswap").checked = Boolean(inv.auto_vram_swap);
+
+    const tbody = document.getElementById("lms-models-tbody");
+    if (!inv.models.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="px-5 py-6 text-center text-zinc-500">Model listesi alınamadı (LM Studio kapalı olabilir).</td></tr>';
+    } else {
+      tbody.innerHTML = inv.models
+        .map(
+          (m) => `
+          <tr class="hover:bg-white/[0.02] transition">
+            <td class="px-5 py-3 font-mono text-zinc-200">${escapeHtml(m.id)}</td>
+            <td class="px-4 py-3 text-zinc-400">${escapeHtml(m.architecture || "—")} ${m.params ? `• ${escapeHtml(m.params)}` : ""}</td>
+            <td class="px-4 py-3 font-mono text-zinc-300">${m.size_gb ? `${m.size_gb} GB` : "—"}</td>
+            <td class="px-4 py-3">
+              ${
+                m.loaded
+                  ? '<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">● VRAM\'DE YÜKLÜ</span>'
+                  : '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] bg-zinc-800 text-zinc-400">Diskte</span>'
+              }
+            </td>
+            <td class="px-5 py-3 text-right">
+              ${
+                m.loaded
+                  ? `<button data-unload="${escapeHtml(m.id)}" class="px-2.5 py-1 rounded-lg text-[11px] bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 transition">Boşalt</button>`
+                  : `<button data-load="${escapeHtml(m.id)}" class="px-2.5 py-1 rounded-lg text-[11px] bg-indigo-600 hover:bg-indigo-500 text-white transition">VRAM'e Yükle</button>`
+              }
+            </td>
+          </tr>`
+        )
+        .join("");
+
+      tbody.querySelectorAll("[data-load]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          btn.textContent = "Yükleniyor...";
+          try {
+            const res = await fetchJSON("/api/lmstudio/load", {
+              method: "POST",
+              body: JSON.stringify({ model: btn.dataset.load }),
+            });
+            alert(res.message);
+          } catch (e) {
+            alert("Hata: " + e.message);
+          }
+          await loadLMInventory();
+        })
+      );
+      tbody.querySelectorAll("[data-unload]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          btn.textContent = "Boşaltılıyor...";
+          try {
+            const res = await fetchJSON("/api/lmstudio/unload", {
+              method: "POST",
+              body: JSON.stringify({ model: btn.dataset.unload }),
+            });
+            alert(res.message);
+          } catch (e) {
+            alert("Hata: " + e.message);
+          }
+          await loadLMInventory();
+        })
+      );
+    }
+
+    // Pipeline editor'daki model dropdown'larını güncel listeyle tazele
+    if (currentPipeline.length) renderPipelineEditor(currentPipeline);
+  } catch (e) {
+    console.error("LM inventory err:", e);
+  }
+}
+
+// --- Ajan Zinciri Düzenleyici (Canlı Model Dropdown + Sistem Promptu) ---
 function renderPipelineEditor(stages) {
   currentPipeline = stages;
   const host = document.getElementById("pipeline-editor");
   host.innerHTML = "";
   stages.forEach((st, idx) => {
-    const box = document.createElement("div");
-    box.className = "stage-item";
-    const tierNote = st.budget_tier === "expensive_escalation" ? " • Yüksek Maliyet" : "";
-    box.innerHTML = `
-      <label style="margin:0;display:flex;align-items:center;gap:6px;color:var(--text);">
-        <input type="checkbox" style="width:auto;" data-p-en="${idx}" ${st.enabled ? "checked" : ""} />
-        <strong>${st.label}</strong>
-        <span class="meta">(${st.role}${tierNote})</span>
-      </label>
-      <input style="margin-top:6px;" data-p-model="${idx}" value="${escapeHtml(st.model || "")}" placeholder="Model ID" />
-      <details>
-        <summary>Sistem Promptu & Limit (max ${st.max_calls_per_run || 5})</summary>
-        <textarea style="margin-top:6px;min-height:60px;" data-p-prompt="${idx}">${escapeHtml(st.system_prompt || "")}</textarea>
-      </details>
+    const modelSet = new Set(availableModels);
+    if (st.model) modelSet.add(st.model);
+    const optionsHtml = Array.from(modelSet)
+      .map((m) => `<option value="${escapeHtml(m)}" ${m === st.model ? "selected" : ""}>${escapeHtml(m)}</option>`)
+      .join("");
+
+    const tierBadge =
+      st.budget_tier === "expensive_escalation"
+        ? '<span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">Yüksek Maliyet • Kilitlenme</span>'
+        : '<span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">Yerel Ücretsiz</span>';
+
+    const card = document.createElement("div");
+    card.className = "rounded-2xl bg-zinc-900/80 border border-white/10 p-4 space-y-3";
+    card.innerHTML = `
+      <div class="flex items-center justify-between gap-2">
+        <label class="flex items-center gap-2.5 text-sm font-semibold text-white cursor-pointer">
+          <input type="checkbox" data-p-en="${idx}" ${st.enabled ? "checked" : ""} class="rounded bg-zinc-800 border-white/20 text-indigo-500" />
+          <span>${idx + 1}. ${escapeHtml(st.label)}</span>
+          <span class="text-xs font-mono font-normal text-zinc-500">(${escapeHtml(st.role)})</span>
+        </label>
+        ${tierBadge}
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div class="sm:col-span-2">
+          <label class="block text-[11px] text-zinc-400 mb-1">LM Studio Modeli</label>
+          <select data-p-model="${idx}" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500">
+            <option value="">— Model seçin —</option>
+            ${optionsHtml}
+          </select>
+        </div>
+        <div>
+          <label class="block text-[11px] text-zinc-400 mb-1">Max Çağrı / Tur</label>
+          <input type="number" min="1" max="50" data-p-max="${idx}" value="${st.max_calls_per_run || 5}" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+        </div>
+      </div>
+      <div>
+        <label class="block text-[11px] text-zinc-400 mb-1">Sistem Promptu (boş bırakılırsa varsayılan çalışır)</label>
+        <textarea rows="3" data-p-prompt="${idx}" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500">${escapeHtml(st.system_prompt || "")}</textarea>
+      </div>
     `;
-    host.appendChild(box);
+    host.appendChild(card);
   });
 }
 
 function readPipelineFromEditor() {
-  return currentPipeline.map((st, idx) => ({
-    ...st,
-    enabled: document.querySelector(`[data-p-en="${idx}"]`).checked,
-    model: document.querySelector(`[data-p-model="${idx}"]`).value.trim(),
-    system_prompt: document.querySelector(`[data-p-prompt="${idx}"]`).value,
-  }));
-}
-
-async function loadProjects() {
-  const host = document.getElementById("projects-list");
-  const { projects } = await fetchJSON("/api/projects");
-  projectsCache = projects;
-  if (!projects.length) {
-    host.innerHTML = '<div class="meta">Henüz kayıtlı proje yok. "+ Ekle" ile GitHub reposu ekleyin.</div>';
-    return;
-  }
-  host.innerHTML = "";
-  projects.forEach((p) => {
-    const el = document.createElement("div");
-    el.className = "list-item" + (p.id === activeProjectId ? " active" : "");
-    el.innerHTML = `
-      <div><strong>${escapeHtml(p.name)}</strong></div>
-      <div class="meta">${escapeHtml(p.repo_url || p.workspace)}</div>
-    `;
-    el.addEventListener("click", () => {
-      activeProjectId = p.id;
-      document.getElementById("repo-url").value = p.repo_url || "";
-      document.getElementById("test-cmd").value = p.test_cmd || "";
-      document.getElementById("workspace").value = p.workspace || "";
-      document.getElementById("target-host").value = p.target_host || "local";
-      if (p.pipeline && p.pipeline.length) renderPipelineEditor(p.pipeline);
-      loadProjects();
-      loadWarRoomMessages();
-    });
-    host.appendChild(el);
+  return currentPipeline.map((st, idx) => {
+    const enEl = document.querySelector(`[data-p-en="${idx}"]`);
+    if (!enEl) return st;
+    return {
+      ...st,
+      enabled: enEl.checked,
+      model: document.querySelector(`[data-p-model="${idx}"]`).value.trim(),
+      max_calls_per_run: parseInt(document.querySelector(`[data-p-max="${idx}"]`).value, 10) || st.max_calls_per_run,
+      system_prompt: document.querySelector(`[data-p-prompt="${idx}"]`).value,
+    };
   });
 }
 
+// --- Projeler ---
+function selectProject(projectId) {
+  const proj = projectsCache.find((p) => p.id === projectId);
+  if (!proj) return;
+  activeProjectId = proj.id;
+  document.getElementById("active-proj-name").textContent = proj.name;
+  const repoEl = document.getElementById("active-proj-repo");
+  if (proj.repo_url) {
+    repoEl.textContent = proj.repo_url.replace(/^https?:\/\/github\.com\//, "");
+    repoEl.href = proj.repo_url;
+    repoEl.classList.remove("hidden");
+  } else {
+    repoEl.classList.add("hidden");
+  }
+  document.getElementById("active-proj-desc").textContent = proj.description || proj.workspace;
+  document.getElementById("test-cmd").value = proj.test_cmd || "uv run pytest -q";
+  document.getElementById("target-host").value = proj.target_host || "local";
+  if (proj.pipeline && proj.pipeline.length) renderPipelineEditor(proj.pipeline);
+  renderProjectsList();
+  loadWarRoomMessages();
+}
+
+function renderProjectsList() {
+  const host = document.getElementById("projects-list");
+  if (!projectsCache.length) {
+    host.innerHTML = '<div class="text-xs text-zinc-500 py-2">Henüz proje yok. "+ Yeni Proje" ile GitHub reposu ekleyin.</div>';
+    return;
+  }
+  host.innerHTML = "";
+  projectsCache.forEach((p) => {
+    const active = p.id === activeProjectId;
+    const btn = document.createElement("button");
+    btn.className = active
+      ? "w-full text-left px-3 py-2.5 rounded-xl bg-indigo-500/15 border border-indigo-500/40 transition"
+      : "w-full text-left px-3 py-2.5 rounded-xl bg-zinc-950/60 hover:bg-white/5 border border-white/5 transition";
+    btn.innerHTML = `
+      <div class="text-xs font-semibold text-white truncate">${escapeHtml(p.name)}</div>
+      <div class="text-[11px] font-mono text-zinc-400 truncate mt-0.5">${escapeHtml((p.repo_url || "").replace(/^https?:\/\/github\.com\//, "") || p.workspace)}</div>
+      ${p.description ? `<div class="text-[11px] text-zinc-500 truncate mt-0.5">${escapeHtml(p.description)}</div>` : ""}
+    `;
+    btn.addEventListener("click", () => selectProject(p.id));
+    host.appendChild(btn);
+  });
+}
+
+async function loadProjects() {
+  const { projects } = await fetchJSON("/api/projects");
+  projectsCache = projects;
+  renderProjectsList();
+  if (!activeProjectId && projects.length) selectProject(projects[0].id);
+}
+
+// --- Görevler, TODO Tahtası ve War Room ---
 async function loadTasks() {
   const list = document.getElementById("tasks-list");
   const { tasks } = await fetchJSON("/api/tasks");
   document.getElementById("tasks-count").textContent = String(tasks.length);
   if (!tasks.length) {
-    list.innerHTML = '<div class="meta">Henüz görev yok.</div>';
+    list.innerHTML = '<div class="text-xs text-zinc-500">Henüz görev yok.</div>';
     return;
   }
   list.innerHTML = "";
   tasks.forEach((t) => {
-    const el = document.createElement("div");
-    el.className = "list-item" + (t.id === activeTaskId ? " active" : "");
-    const st = t.current_stage ? ` • ${t.current_stage}` : "";
+    const active = t.id === activeTaskId;
+    const statusCls =
+      t.status === "completed"
+        ? "text-emerald-400"
+        : t.status === "running"
+        ? "text-sky-400"
+        : t.status === "failed"
+        ? "text-red-400"
+        : "text-zinc-400";
+    const el = document.createElement("button");
+    el.className = active
+      ? "w-full text-left p-2.5 rounded-xl bg-sky-500/15 border border-sky-500/40 transition"
+      : "w-full text-left p-2.5 rounded-xl bg-zinc-950/60 hover:bg-white/5 border border-white/5 transition";
     el.innerHTML = `
-      <div><strong>${escapeHtml(t.goal.slice(0, 72))}</strong></div>
-      <div class="meta">${t.id} • ${t.status}${escapeHtml(st)}</div>
+      <div class="text-xs font-medium text-white line-clamp-2">${escapeHtml(t.goal)}</div>
+      <div class="flex items-center justify-between text-[11px] mt-1">
+        <span class="font-mono text-zinc-500">${t.id}</span>
+        <span class="font-medium ${statusCls}">${escapeHtml(t.status)}${t.current_stage ? ` • ${escapeHtml(t.current_stage)}` : ""}</span>
+      </div>
     `;
     el.addEventListener("click", () => watchTask(t.id));
     list.appendChild(el);
   });
 }
 
-function renderMessages(messages) {
-  const host = document.getElementById("pane-warroom");
-  if (!messages.length) {
-    host.innerHTML = '<div class="card meta">Henüz yapay zeka konuşması yok. Görev başladığında hangi modele ne sorulduğu ve cevabı burada canlı görünecek.</div>';
+function renderTodos(steps) {
+  const host = document.getElementById("pane-todos");
+  if (!steps || !steps.length) {
+    host.innerHTML = '<div class="text-xs text-zinc-500">Baş Komutan henüz TODO oluşturmadı.</div>';
     return;
   }
-  host.innerHTML = messages
-    .map((m) => {
-      const cls = m.status === "refused" ? "msg-card refused" : "msg-card";
-      const tagCls =
-        m.status === "refused"
-          ? "role-tag refused"
-          : m.role === "uncensored"
-          ? "role-tag uncensored"
-          : "role-tag";
-      const noteHtml = m.note ? `<div class="meta" style="color:var(--warn);margin-bottom:6px;">⚡ ${escapeHtml(m.note)}</div>` : "";
+  host.innerHTML = steps
+    .map((s) => {
+      const stCls =
+        s.status === "done"
+          ? "bg-emerald-500/15 text-emerald-300"
+          : s.status === "running"
+          ? "bg-sky-500/15 text-sky-300"
+          : s.status === "failed"
+          ? "bg-red-500/15 text-red-300"
+          : "bg-zinc-800 text-zinc-400";
       return `
-        <div class="${cls}">
-          <div class="msg-head">
-            <div>
-              <span class="${tagCls}">${escapeHtml(m.label)}</span>
-              <span class="meta" style="margin-left:6px;">${escapeHtml(m.model)}</span>
-            </div>
-            <span class="meta">${m.duration_ms || 0} ms • ${escapeHtml(m.status)}</span>
+        <div class="p-2.5 rounded-xl bg-zinc-950/70 border border-white/5 flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <span class="inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 mr-1.5">${escapeHtml(s.assigned_to || "coder")}</span>
+            <span class="text-xs text-zinc-200">${s.index}. ${escapeHtml(s.title)}</span>
           </div>
-          ${noteHtml}
-          <details>
-            <summary>Ne soruldu? (Prompt'u aç)</summary>
-            <pre>${escapeHtml(m.prompt)}</pre>
-          </details>
-          <div style="margin-top:8px;">
-            <div class="meta">Cevap:</div>
-            <pre>${escapeHtml(m.response)}</pre>
-          </div>
-        </div>
-      `;
+          <span class="shrink-0 text-[10px] font-mono px-2 py-0.5 rounded-full ${stCls}">${escapeHtml(s.status)}</span>
+        </div>`;
     })
     .join("");
 }
 
-function renderTodos(steps) {
-  const host = document.getElementById("pane-todos");
-  if (!steps || !steps.length) {
-    host.innerHTML = '<div class="card meta">Baş Komutan henüz TODO listesi oluşturmadı.</div>';
+function renderMessages(messages) {
+  const host = document.getElementById("subpane-warroom");
+  if (!messages.length) {
+    host.innerHTML = '<div class="rounded-xl bg-zinc-950/60 border border-white/5 p-5 text-center text-xs text-zinc-500">Henüz yapay zeka konuşması yok. Görev başlatıldığında hangi modele ne sorulduğu ve tam cevabı burada canlı akacak.</div>';
     return;
   }
-  host.innerHTML = steps
-    .map(
-      (s) => `
-      <div class="todo-row">
-        <div>
-          <span class="role-tag" style="margin-right:6px;">${escapeHtml(s.assigned_to || "coder")}</span>
-          <span>${s.index}. ${escapeHtml(s.title)}</span>
-        </div>
-        <span class="meta">${escapeHtml(s.status)} • deneme ${s.attempts || 0}</span>
-      </div>`
-    )
+  host.innerHTML = messages
+    .map((m) => {
+      const borderCls = m.status === "refused" ? "border-amber-500/50" : "border-white/10";
+      const tagCls =
+        m.status === "refused"
+          ? "bg-amber-500/20 text-amber-300"
+          : m.role === "uncensored"
+          ? "bg-violet-500/20 text-violet-300"
+          : "bg-sky-500/15 text-sky-300";
+      const noteHtml = m.note ? `<div class="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-1.5 mt-2">⚡ ${escapeHtml(m.note)}</div>` : "";
+      return `
+        <div class="rounded-xl bg-zinc-950/80 border ${borderCls} p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="text-[11px] font-semibold px-2 py-0.5 rounded-md ${tagCls}">${escapeHtml(m.label)}</span>
+              <span class="text-xs font-mono text-zinc-400">${escapeHtml(m.model)}</span>
+            </div>
+            <span class="text-[11px] font-mono text-zinc-500">${m.duration_ms || 0} ms • ${escapeHtml(m.status)}</span>
+          </div>
+          ${noteHtml}
+          <details class="mt-2.5">
+            <summary class="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer select-none">Ne soruldu? (Gönderilen Prompt'u Göster)</summary>
+            <pre class="mt-2 rounded-lg bg-zinc-900 border border-white/5 p-3 text-[11px] font-mono text-zinc-300 max-h-60 overflow-y-auto">${escapeHtml(m.prompt)}</pre>
+          </details>
+          <div class="mt-2.5">
+            <div class="text-[11px] font-medium text-zinc-400 mb-1">Model Yanıtı:</div>
+            <pre class="rounded-lg bg-zinc-900/80 border border-white/5 p-3 text-xs font-mono text-zinc-100 max-h-72 overflow-y-auto">${escapeHtml(m.response)}</pre>
+          </div>
+        </div>`;
+    })
     .join("");
 }
 
@@ -224,8 +448,7 @@ async function loadWarRoomMessages() {
 async function watchTask(taskId) {
   activeTaskId = taskId;
   const task = await fetchJSON(`/api/tasks/${taskId}`);
-  document.getElementById("active-title").textContent = task.goal;
-  document.getElementById("active-sub").textContent = `Görev ${task.id} • ${task.status} • ${task.current_stage || "hazır"}`;
+  document.getElementById("active-stage-badge").textContent = task.current_stage || task.status;
   renderTodos(task.steps);
   document.getElementById("log-output").textContent = task.logs.map((l) => l.msg).join("\n");
   await loadWarRoomMessages();
@@ -240,7 +463,7 @@ async function watchTask(taskId) {
     out.textContent += (out.textContent ? "\n" : "") + data.msg;
     out.scrollTop = out.scrollHeight;
     const fresh = await fetchJSON(`/api/tasks/${taskId}`);
-    document.getElementById("active-sub").textContent = `Görev ${fresh.id} • ${fresh.status} • ${fresh.current_stage || ""}`;
+    document.getElementById("active-stage-badge").textContent = fresh.current_stage || fresh.status;
     renderTodos(fresh.steps);
     await loadWarRoomMessages();
   };
@@ -249,11 +472,16 @@ async function watchTask(taskId) {
 async function submitTask(startImmediately) {
   const goal = document.getElementById("goal").value.trim();
   if (!goal) return;
+  const proj = projectsCache.find((p) => p.id === activeProjectId);
+  if (!proj) {
+    alert("Önce bir proje seçin veya '+ Yeni Proje' ile GitHub reposu oluşturun.");
+    openProjModal();
+    return;
+  }
   const payload = {
     goal,
-    project_id: activeProjectId || "",
-    repo_url: document.getElementById("repo-url").value.trim(),
-    workspace: document.getElementById("workspace").value.trim() || null,
+    project_id: proj.id,
+    repo_url: proj.repo_url,
     test_cmd: document.getElementById("test-cmd").value.trim(),
     target_host: document.getElementById("target-host").value,
     mode: "pipeline",
@@ -270,30 +498,23 @@ async function submitTask(startImmediately) {
   watchTask(res.id);
 }
 
+// --- Buton Bağlantıları ---
 document.getElementById("btn-send").addEventListener("click", () => submitTask(true));
 document.getElementById("btn-queue").addEventListener("click", () => submitTask(false));
-document.getElementById("btn-new-proj").addEventListener("click", async () => {
-  const name = prompt("Proje adı (örn. Coddur):");
-  if (!name) return;
-  const repo = prompt("GitHub Repo Linki:", document.getElementById("repo-url").value || "https://github.com/tufankoc/coddur") || "";
-  const created = await fetchJSON("/api/projects", {
-    method: "POST",
-    body: JSON.stringify({
-      name,
-      repo_url: repo.trim(),
-      test_cmd: document.getElementById("test-cmd").value.trim() || "pytest -q",
-      target_host: document.getElementById("target-host").value,
-      pipeline: readPipelineFromEditor(),
-    }),
+document.getElementById("btn-save-pipeline").addEventListener("click", async () => {
+  if (!activeProjectId) return alert("Önce sol menüden bir proje seçin.");
+  await fetchJSON(`/api/projects/${activeProjectId}/pipeline`, {
+    method: "PUT",
+    body: JSON.stringify({ pipeline: readPipelineFromEditor() }),
   });
-  activeProjectId = created.id;
   await loadProjects();
+  alert("Ajan zinciri ve sistem promptları projeye kaydedildi.");
 });
 
 document.getElementById("btn-wake-win").addEventListener("click", async () => {
   const res = await fetchJSON("/api/remote/windows/wake", { method: "POST" });
   alert(res.ok ? res.actions.join("\n") : res.message);
-  loadWindowsStatus();
+  await Promise.all([loadWindowsStatus(), loadLMInventory()]);
 });
 
 document.getElementById("btn-update").addEventListener("click", async () => {
@@ -305,9 +526,24 @@ document.getElementById("btn-update").addEventListener("click", async () => {
 document.getElementById("btn-refresh").addEventListener("click", () => {
   loadHealth();
   loadWindowsStatus();
+  loadLMInventory();
   loadProjects();
   loadTasks();
   loadWarRoomMessages();
+});
+
+document.getElementById("btn-refresh-lms").addEventListener("click", loadLMInventory);
+document.getElementById("btn-unload-all").addEventListener("click", async () => {
+  const res = await fetchJSON("/api/lmstudio/unload", { method: "POST", body: JSON.stringify({}) });
+  alert(res.message);
+  loadLMInventory();
+});
+
+document.getElementById("toggle-autoswap").addEventListener("change", async (ev) => {
+  await fetchJSON("/api/lmstudio/settings", {
+    method: "PATCH",
+    body: JSON.stringify({ auto_vram_swap: ev.target.checked }),
+  });
 });
 
 document.getElementById("btn-stop").addEventListener("click", async () => {
@@ -325,14 +561,16 @@ document.getElementById("btn-advisor").addEventListener("click", async () => {
 
 async function init() {
   const { pipeline } = await fetchJSON("/api/pipeline/defaults");
-  renderPipelineEditor(pipeline);
-  await Promise.all([loadHealth(), loadWindowsStatus(), loadProjects(), loadTasks(), loadWarRoomMessages()]);
-  pollTimer = setInterval(() => {
+  currentPipeline = pipeline;
+  await Promise.all([loadHealth(), loadWindowsStatus(), loadLMInventory(), loadProjects(), loadTasks(), loadWarRoomMessages()]);
+  renderPipelineEditor(currentPipeline);
+  setInterval(() => {
     if (document.visibilityState === "visible") {
       loadTasks();
+      loadLMInventory();
       if (activeTaskId) loadWarRoomMessages();
     }
-  }, 5000);
+  }, 8000);
 }
 
 init();

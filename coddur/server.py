@@ -4,6 +4,7 @@ import asyncio
 import os
 from typing import Any, Dict, List, Optional, Set
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -28,13 +29,23 @@ WEB_DIR = ROOT_DIR / "web"
 
 class CreateProjectRequest(BaseModel):
     name: str = Field(..., min_length=1)
-    repo_url: str = ""
+    description: str = ""
+    repo_url: str = Field(..., min_length=4)
     branch: str = "main"
     workspace: Optional[str] = None
     test_cmd: str = "pytest -q"
     target_host: str = "local"  # "local" | "windows_5060"
     max_fix_cycles: int = 4
     pipeline: Optional[List[Dict[str, Any]]] = None
+
+
+class LMModelActionRequest(BaseModel):
+    model: Optional[str] = None
+    target: str = "auto"  # "auto" | "local" | "windows_5060"
+
+
+class LMSettingsRequest(BaseModel):
+    auto_vram_swap: bool
 
 
 class UpdatePipelineRequest(BaseModel):
@@ -144,6 +155,63 @@ def create_app() -> FastAPI:
     async def windows_wake() -> dict:
         return await asyncio.to_thread(windows_node.ensure_services_running)
 
+    @app.get("/api/lmstudio/inventory")
+    async def lmstudio_inventory(target: str = "auto") -> dict:
+        local_inv = await asyncio.to_thread(orchestrator.lmstudio.get_detailed_inventory)
+        local_inv["source"] = "local"
+        local_inv["auto_vram_swap"] = config.lmstudio.auto_vram_swap
+        if target == "local" or (target == "auto" and local_inv["online"]):
+            return local_inv
+
+        # Mac'te yerel LM Studio kapalıysa Windows 5060'taki canlı envanteri çek
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                r = await client.get(f"{windows_node.coddur_url}/api/lmstudio/inventory?target=local")
+                if r.status_code == 200:
+                    data = r.json()
+                    data["source"] = "windows_5060"
+                    return data
+        except Exception:
+            pass
+        return local_inv
+
+    @app.post("/api/lmstudio/load")
+    async def lmstudio_load(req: LMModelActionRequest) -> dict:
+        if not req.model:
+            raise HTTPException(status_code=400, detail="Model ID gerekli")
+        if req.target == "windows_5060" or (req.target == "auto" and not orchestrator.lmstudio.check_status().online):
+            try:
+                return await asyncio.to_thread(
+                    windows_node.forward_task,
+                    "/api/lmstudio/load",
+                    {"model": req.model, "target": "local"},
+                    120.0,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Windows 5060 load hatası: {exc}") from exc
+        ok, msg = await asyncio.to_thread(orchestrator.lmstudio.load_model, req.model)
+        return {"ok": ok, "message": msg}
+
+    @app.post("/api/lmstudio/unload")
+    async def lmstudio_unload(req: LMModelActionRequest) -> dict:
+        if req.target == "windows_5060" or (req.target == "auto" and not orchestrator.lmstudio.check_status().online):
+            try:
+                return await asyncio.to_thread(
+                    windows_node.forward_task,
+                    "/api/lmstudio/unload",
+                    {"model": req.model, "target": "local"},
+                    30.0,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Windows 5060 unload hatası: {exc}") from exc
+        ok, msg = await asyncio.to_thread(orchestrator.lmstudio.unload_model, req.model)
+        return {"ok": ok, "message": msg}
+
+    @app.patch("/api/lmstudio/settings")
+    async def lmstudio_settings(req: LMSettingsRequest) -> dict:
+        config.lmstudio.auto_vram_swap = req.auto_vram_swap
+        return {"ok": True, "auto_vram_swap": config.lmstudio.auto_vram_swap}
+
     @app.get("/api/profiles")
     async def list_profiles() -> dict:
         return {
@@ -167,6 +235,7 @@ def create_app() -> FastAPI:
         merged = [s.model_dump() for s in merge_pipeline_with_defaults(req.pipeline)]
         return store.create_project(
             name=req.name,
+            description=req.description,
             repo_url=req.repo_url,
             branch=req.branch,
             workspace=workspace,

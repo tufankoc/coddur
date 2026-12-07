@@ -1,281 +1,323 @@
 <!doctype html>
-<html lang="tr">
+<html lang="tr" class="dark h-full bg-zinc-950">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="manifest" href="/manifest.json" />
-  <title>Coddur — Otonom Ajan Komuta Merkezi</title>
+  <title>Coddur — 5060 Otonom Komuta Merkezi</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['-apple-system', 'BlinkMacSystemFont', 'SF Pro Text', 'Inter', 'Segoe UI', 'sans-serif'],
+            mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'monospace'],
+          }
+        }
+      }
+    };
+  </script>
   <style>
-    :root {
-      --bg: #090b0f;
-      --panel: #10141b;
-      --panel-2: #161c26;
-      --border: #222a37;
-      --text: #ecf1f7;
-      --muted: #8a95a8;
-      --accent: #38bdf8;
-      --accent-soft: rgba(56, 189, 248, 0.14);
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --err: #ef4444;
-      --purple: #a78bfa;
-    }
-    * { box-sizing: border-box; }
-    html, body { height: 100%; margin: 0; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      display: flex;
-      flex-direction: column;
-      font-size: 14px;
-      line-height: 1.45;
-    }
-    header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 12px 18px;
-      background: var(--panel);
-      border-bottom: 1px solid var(--border);
-    }
-    .brand { display: flex; align-items: center; gap: 10px; }
-    .brand-dot {
-      width: 10px; height: 10px; border-radius: 50%;
-      background: var(--accent); box-shadow: 0 0 12px var(--accent);
-    }
-    .brand h1 { margin: 0; font-size: 1.05rem; letter-spacing: -0.02em; }
-    .pills { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .pill {
-      font-size: 0.76rem; padding: 4px 10px; border-radius: 999px;
-      background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
-    }
-    .pill.ok { color: var(--ok); border-color: rgba(34,197,94,0.35); }
-    .pill.warn { color: var(--warn); border-color: rgba(245,158,11,0.35); }
-    .pill.err { color: var(--err); border-color: rgba(239,68,68,0.35); }
-    .shell {
-      flex: 1;
-      display: grid;
-      grid-template-columns: 270px minmax(0, 1fr) 360px;
-      min-height: 0;
-    }
-    @media (max-width: 1120px) {
-      .shell { grid-template-columns: 1fr; overflow-y: auto; }
-    }
-    .col {
-      border-right: 1px solid var(--border);
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      overflow-y: auto;
-      padding: 14px;
-      gap: 12px;
-    }
-    .col:last-child { border-right: none; }
-    .section-title {
-      font-size: 0.74rem;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--muted);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 6px;
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px;
-    }
-    .list-item {
-      padding: 9px 10px;
-      border-radius: 9px;
-      border: 1px solid transparent;
-      cursor: pointer;
-      margin-bottom: 6px;
-      background: var(--panel-2);
-    }
-    .list-item:hover { border-color: var(--border); }
-    .list-item.active { border-color: var(--accent); background: var(--accent-soft); }
-    .meta { font-size: 0.75rem; color: var(--muted); }
-    label { display: block; font-size: 0.76rem; color: var(--muted); margin: 8px 0 4px; }
-    input, textarea, select {
-      width: 100%;
-      background: var(--bg);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 8px 10px;
-      font: inherit;
-      font-size: 0.86rem;
-    }
-    textarea { min-height: 76px; resize: vertical; }
-    button {
-      border: 1px solid var(--border);
-      background: var(--panel-2);
-      color: var(--text);
-      padding: 7px 12px;
-      border-radius: 9px;
-      font: inherit;
-      font-size: 0.82rem;
-      font-weight: 500;
-      cursor: pointer;
-    }
-    button.primary { background: var(--accent); color: #05111a; border-color: transparent; }
-    button.danger { border-color: rgba(239,68,68,0.45); color: #fca5a5; }
-    button.small { padding: 4px 9px; font-size: 0.75rem; }
-    button:hover { opacity: 0.92; }
-    .actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
-    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
-    .tab { background: transparent; border-color: transparent; color: var(--muted); }
-    .tab.active { background: var(--panel-2); border-color: var(--border); color: var(--text); }
-    .msg-card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px;
-      margin-bottom: 10px;
-    }
-    .msg-card.refused { border-color: rgba(245,158,11,0.55); }
-    .msg-head {
-      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 8px; margin-bottom: 8px;
-    }
-    .role-tag {
-      font-size: 0.73rem; font-weight: 600; padding: 2px 8px; border-radius: 6px;
-      background: var(--accent-soft); color: var(--accent);
-    }
-    .role-tag.uncensored { background: rgba(167,139,250,0.18); color: var(--purple); }
-    .role-tag.refused { background: rgba(245,158,11,0.2); color: var(--warn); }
-    details { margin-top: 6px; }
-    summary { cursor: pointer; font-size: 0.78rem; color: var(--muted); user-select: none; }
-    pre {
-      background: #06080b;
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 10px;
-      overflow-x: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.78rem;
-      margin: 6px 0 0;
-    }
-    .todo-row {
-      display: flex; justify-content: space-between; align-items: center; gap: 10px;
-      padding: 9px 11px; border-radius: 9px; background: var(--panel); border: 1px solid var(--border);
-      margin-bottom: 7px;
-    }
-    .stage-item {
-      border: 1px solid var(--border); border-radius: 9px; padding: 9px;
-      background: var(--bg); margin-bottom: 8px;
-    }
+    /* İnternetsiz ortamda bile temel dark shell okunabilirliğini koruyan hafif fallback */
+    body { background: #09090b; color: #f4f4f5; }
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.22); }
+    pre { white-space: pre-wrap; word-break: break-word; }
   </style>
 </head>
-<body>
-  <header>
-    <div class="brand">
-      <div class="brand-dot"></div>
-      <div>
-        <h1>Coddur</h1>
-        <div id="version-meta" class="meta">Yükleniyor...</div>
-      </div>
-    </div>
-    <div class="pills">
-      <div id="health-pill" class="pill">Yerel...</div>
-      <div id="win-pill" class="pill">Windows 5060...</div>
-      <button class="small" id="btn-wake-win">5060 Başlat</button>
-      <button class="small" id="btn-update">GitHub Güncelle</button>
-      <button class="small" id="btn-refresh">↻</button>
-    </div>
-  </header>
-
-  <main class="shell">
-    <!-- SOL SÜTUN: Projeler & Görevler -->
-    <aside class="col">
-      <div>
-        <div class="section-title">
-          <span>Projeler (GitHub)</span>
-          <button class="small" id="btn-new-proj">+ Ekle</button>
+<body class="h-full overflow-hidden bg-zinc-950 text-zinc-100 antialiased selection:bg-indigo-500/30">
+  <div class="flex h-full">
+    <!-- SOL SIDEBAR (Tailwind UI Dark Application Shell) -->
+    <aside class="hidden md:flex md:w-72 flex-col bg-zinc-900/90 border-r border-white/10 shrink-0">
+      <!-- Marka & Sürüm -->
+      <div class="h-16 px-5 flex items-center justify-between border-b border-white/10">
+        <div class="flex items-center gap-3">
+          <div class="h-8 w-8 rounded-lg bg-gradient-to-br from-indigo-500 to-sky-400 flex items-center justify-center shadow-lg shadow-indigo-500/20">
+            <svg class="w-4 h-4 text-white" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/>
+            </svg>
+          </div>
+          <div>
+            <div class="text-sm font-semibold tracking-tight text-white">Coddur</div>
+            <div id="version-meta" class="text-[11px] text-zinc-400 font-mono">yükleniyor...</div>
+          </div>
         </div>
-        <div id="projects-list" class="meta">Henüz kayıtlı proje yok.</div>
+        <button id="btn-refresh" title="Yenile" class="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
+          </svg>
+        </button>
       </div>
 
-      <div style="margin-top:6px;">
-        <div class="section-title">
-          <span>Görevler</span>
-          <span id="tasks-count" class="meta">0</span>
+      <!-- Ana Navigasyon -->
+      <nav class="px-3 py-4 space-y-1 border-b border-white/10">
+        <button data-view="warroom" class="nav-btn w-full flex items-center gap-3 px-3 py-2 text-sm font-medium rounded-lg bg-white/10 text-white transition">
+          <svg class="w-4 h-4 text-sky-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z"/>
+          </svg>
+          Komuta & Sohbet Odası
+        </button>
+        <button data-view="lmstudio" class="nav-btn w-full flex items-center justify-between px-3 py-2 text-sm font-medium rounded-lg text-zinc-400 hover:bg-white/5 hover:text-white transition">
+          <span class="flex items-center gap-3">
+            <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z"/>
+            </svg>
+            LM Studio & 5060 GPU
+          </span>
+          <span id="nav-lms-badge" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">—</span>
+        </button>
+        <button data-view="pipeline" class="nav-btn w-full flex items-center gap-3 px-3 py-2 text-sm font-medium rounded-lg text-zinc-400 hover:bg-white/5 hover:text-white transition">
+          <svg class="w-4 h-4 text-violet-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z"/>
+          </svg>
+          Ajan Zinciri & Promptlar
+        </button>
+      </nav>
+
+      <!-- Projeler Listesi -->
+      <div class="flex-1 overflow-y-auto px-3 py-4">
+        <div class="px-2 mb-2 flex items-center justify-between">
+          <span class="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Projeler (GitHub)</span>
+          <button id="btn-open-proj-modal" class="text-xs font-medium text-indigo-400 hover:text-indigo-300 transition">+ Yeni Proje</button>
         </div>
-        <div id="tasks-list" class="meta">Henüz görev yok.</div>
+        <div id="projects-list" class="space-y-1.5 text-xs text-zinc-500 px-1">Yükleniyor...</div>
+      </div>
+
+      <!-- Alt 5060 GPU Canlı Mini Bar -->
+      <div class="p-3.5 border-t border-white/10 bg-zinc-950/60">
+        <div class="flex items-center justify-between text-[11px] mb-1.5">
+          <span class="font-medium text-zinc-300 flex items-center gap-1.5">
+            <span id="gpu-dot" class="h-2 w-2 rounded-full bg-zinc-600"></span>
+            RTX 5060 VRAM
+          </span>
+          <span id="sidebar-vram-text" class="font-mono text-zinc-400">—</span>
+        </div>
+        <div class="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+          <div id="sidebar-vram-bar" class="h-full bg-gradient-to-r from-emerald-500 to-sky-400 transition-all duration-500" style="width: 0%"></div>
+        </div>
       </div>
     </aside>
 
-    <!-- ORTA SÜTUN: Ortak Ajan Sohbet Odası + TODO Tahtası + Canlı Log -->
-    <section class="col">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+    <!-- ANA İÇERİK ALANI -->
+    <div class="flex-1 flex flex-col min-w-0">
+      <!-- Üst Sticky Topbar -->
+      <header class="h-16 px-5 flex items-center justify-between gap-4 bg-zinc-950/80 backdrop-blur-md border-b border-white/10 shrink-0">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2.5">
+            <h1 id="active-proj-name" class="text-sm font-semibold text-white truncate">Proje Seçilmedi</h1>
+            <a id="active-proj-repo" href="#" target="_blank" class="hidden text-xs font-mono text-sky-400 hover:underline truncate max-w-xs"></a>
+          </div>
+          <p id="active-proj-desc" class="text-xs text-zinc-400 truncate">Sol menüden bir proje seçin veya "+ Yeni Proje" ile GitHub reposu ekleyin.</p>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <span id="win-pill" class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-zinc-900 border border-white/10 text-zinc-400">5060 kontrol...</span>
+          <button id="btn-wake-win" class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-zinc-200 transition">5060 Başlat</button>
+          <button id="btn-update" class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-zinc-200 transition">GitHub Güncelle</button>
+          <button id="btn-open-proj-modal-top" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm shadow-indigo-500/25 transition">+ Yeni Proje</button>
+        </div>
+      </header>
+
+      <!-- GÖRÜNÜM 1: KOMUTA & SOHBET ODASI -->
+      <section id="view-warroom" class="view-pane flex-1 overflow-y-auto p-5 space-y-5">
+        <!-- Hızlı Görev Gönderim Çubuğu -->
+        <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4 shadow-sm">
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">
+            <div class="lg:col-span-7">
+              <label class="block text-[11px] font-medium text-zinc-400 mb-1">Ana Hedef (İstenen Son Çıktı)</label>
+              <textarea id="goal" rows="2" placeholder="Baş Komutan'a hedefi verin — sistem TODO çıkarıp sırayla uygular, test eder, sansürde kurtarıcıya geçer..." class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-indigo-500 transition"></textarea>
+            </div>
+            <div class="lg:col-span-5 grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Çalışma Makinesi</label>
+                <select id="target-host" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500">
+                  <option value="local">Bu Makine (Local)</option>
+                  <option value="windows_5060">Windows 5060 PC</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Test Komutu</label>
+                <input id="test-cmd" value="uv run pytest -q" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500" />
+              </div>
+              <div class="col-span-2 flex items-end gap-2">
+                <button id="btn-send" class="flex-1 py-2 px-4 rounded-xl text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-zinc-950 transition shadow-sm shadow-sky-500/20">Gönder & Otonom Başlat</button>
+                <button id="btn-queue" class="py-2 px-3 rounded-xl text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition">Kuyruğa Ekle</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Alt Asimetrik 2 Sütun: Sol (Görevler + TODO), Sağ (Şeffaf War Room + Log) -->
+        <div class="grid grid-cols-1 xl:grid-cols-12 gap-5">
+          <!-- Sol: Görevler & TODO -->
+          <div class="xl:col-span-4 space-y-5">
+            <div class="rounded-2xl bg-zinc-900/70 border border-white/10 p-4">
+              <div class="flex items-center justify-between mb-3">
+                <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Görev Geçmişi</h2>
+                <span id="tasks-count" class="text-[11px] font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300">0</span>
+              </div>
+              <div id="tasks-list" class="space-y-2 max-h-64 overflow-y-auto text-xs text-zinc-500">Henüz görev yok.</div>
+            </div>
+
+            <div class="rounded-2xl bg-zinc-900/70 border border-white/10 p-4">
+              <div class="flex items-center justify-between mb-3">
+                <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Baş Komutan TODO Tahtası</h2>
+                <span id="active-stage-badge" class="text-[11px] font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400">—</span>
+              </div>
+              <div id="pane-todos" class="space-y-2 text-xs text-zinc-500">Bir görev seçin veya başlatın.</div>
+            </div>
+          </div>
+
+          <!-- Sağ: Ortak Ajan Sohbet Odası + Ham Log -->
+          <div class="xl:col-span-8 rounded-2xl bg-zinc-900/70 border border-white/10 p-4 flex flex-col">
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-white/10">
+              <div class="flex items-center gap-2">
+                <button data-subtab="warroom" class="subtab-btn px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/10 text-white">Ajan Sohbet Odası (Prompt → Cevap)</button>
+                <button data-subtab="logs" class="subtab-btn px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-white">Canlı Terminal Logları</button>
+              </div>
+              <div class="flex items-center gap-2">
+                <button id="btn-advisor" class="px-2.5 py-1 rounded-lg text-xs bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition">Danışman Paketi</button>
+                <button id="btn-stop" class="px-2.5 py-1 rounded-lg text-xs bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 transition">Durdur</button>
+              </div>
+            </div>
+
+            <div id="subpane-warroom" class="space-y-3 overflow-y-auto max-h-[62vh] pr-1"></div>
+            <div id="subpane-logs" class="hidden">
+              <pre id="log-output" class="rounded-xl bg-zinc-950 border border-white/10 p-3.5 text-xs font-mono text-zinc-300 max-h-[62vh] overflow-y-auto"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- GÖRÜNÜM 2: LM STUDIO & 5060 GPU KONTROL PANELİ -->
+      <section id="view-lmstudio" class="view-pane hidden flex-1 overflow-y-auto p-5 space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-base font-semibold text-white">LM Studio & RTX 5060 Canlı Motor Kontrolü</h2>
+            <p id="lms-source-meta" class="text-xs text-zinc-400">Canlı telemetri yükleniyor...</p>
+          </div>
+          <div class="flex items-center gap-2.5">
+            <label class="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-zinc-900 border border-white/10 text-xs text-zinc-300 cursor-pointer">
+              <input id="toggle-autoswap" type="checkbox" class="rounded bg-zinc-800 border-white/20 text-indigo-500" />
+              Otomatik VRAM Swap (`lms load/unload`)
+            </label>
+            <button id="btn-unload-all" class="px-3 py-1.5 rounded-xl text-xs font-medium bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 transition">VRAM'deki Tüm Modelleri Boşalt</button>
+            <button id="btn-refresh-lms" class="px-3 py-1.5 rounded-xl text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-white transition">Yenile</button>
+          </div>
+        </div>
+
+        <!-- 4 KPI Kartı -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4">
+            <div class="text-[11px] uppercase tracking-wider text-zinc-400">GPU & Durum</div>
+            <div id="kpi-gpu-name" class="text-sm font-semibold text-white mt-1.5 truncate">—</div>
+            <div id="kpi-lms-status" class="text-xs text-zinc-400 mt-1">—</div>
+          </div>
+          <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4">
+            <div class="text-[11px] uppercase tracking-wider text-zinc-400">VRAM Kullanımı</div>
+            <div id="kpi-vram" class="text-lg font-bold font-mono text-white mt-1">—</div>
+            <div class="w-full h-1.5 rounded-full bg-zinc-800 mt-2 overflow-hidden">
+              <div id="kpi-vram-bar" class="h-full bg-gradient-to-r from-emerald-500 to-sky-400 transition-all" style="width:0%"></div>
+            </div>
+          </div>
+          <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4">
+            <div class="text-[11px] uppercase tracking-wider text-zinc-400">GPU Yükü / Sıcaklık</div>
+            <div id="kpi-util" class="text-lg font-bold font-mono text-white mt-1">—</div>
+            <div id="kpi-temp" class="text-xs text-zinc-400 mt-1">—</div>
+          </div>
+          <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4">
+            <div class="text-[11px] uppercase tracking-wider text-zinc-400">Yüklü / Toplam Model</div>
+            <div id="kpi-models-count" class="text-lg font-bold font-mono text-white mt-1">—</div>
+            <div id="kpi-lms-url" class="text-[11px] font-mono text-zinc-500 mt-1 truncate">—</div>
+          </div>
+        </div>
+
+        <!-- Model Tablosu -->
+        <div class="rounded-2xl bg-zinc-900/80 border border-white/10 overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-white/10 flex items-center justify-between">
+            <h3 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">LM Studio Disk & VRAM Modelleri</h3>
+            <span class="text-xs text-zinc-500">8 GB VRAM'de 7B–8B modeller %100 GPU hızında, 14B–27B modeller RAM offload ile çalışır</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="bg-zinc-950/60 text-zinc-400 uppercase text-[11px]">
+                <tr>
+                  <th class="px-5 py-3">Model ID</th>
+                  <th class="px-4 py-3">Mimari / Parametre</th>
+                  <th class="px-4 py-3">Boyut</th>
+                  <th class="px-4 py-3">Durum</th>
+                  <th class="px-5 py-3 text-right">Aksiyon</th>
+                </tr>
+              </thead>
+              <tbody id="lms-models-tbody" class="divide-y divide-white/5"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- GÖRÜNÜM 3: AJAN ZİNCİRİ & SİSTEM PROMPTLARI -->
+      <section id="view-pipeline" class="view-pane hidden flex-1 overflow-y-auto p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-base font-semibold text-white">Ajan Zinciri, Model Atamaları & Koşullu Fallback</h2>
+            <p class="text-xs text-zinc-400">Her aşamaya LM Studio'daki canlı modellerden seçim yapın. Boş bırakılan sistem promptları otomatik varsayılanla çalışır.</p>
+          </div>
+          <button id="btn-save-pipeline" class="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition">Seçili Projeye Kaydet</button>
+        </div>
+        <div id="pipeline-editor" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- YENİ PROJE MODALI (Tailwind UI Dialog) -->
+  <div id="proj-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+    <div id="proj-modal-backdrop" class="fixed inset-0 bg-zinc-950/80 backdrop-blur-sm"></div>
+    <div class="relative z-10 w-full max-w-lg rounded-2xl bg-zinc-900 border border-white/10 shadow-2xl overflow-hidden">
+      <div class="px-6 py-4 border-b border-white/10 flex items-center justify-between">
         <div>
-          <strong id="active-title">Ortak Ajan Sohbet Odası (War Room)</strong>
-          <div id="active-sub" class="meta">Bir görev seçin veya sağdan yeni hedef gönderin.</div>
+          <h3 class="text-base font-semibold text-white">Yeni Proje Oluştur</h3>
+          <p class="text-xs text-zinc-400">Her proje bir GitHub deposu ile başlar; tüm ajanlar bu proje altında ortak konuşur.</p>
         </div>
-        <div class="actions" style="margin:0;">
-          <button class="small" id="btn-advisor">Danışman Paketi</button>
-          <button class="small danger" id="btn-stop">Durdur</button>
+        <button id="btn-close-proj-modal" class="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5">✕</button>
+      </div>
+      <form id="proj-form" class="p-6 space-y-4">
+        <div>
+          <label class="block text-xs font-medium text-zinc-300 mb-1">Proje Adı <span class="text-red-400">*</span></label>
+          <input id="m-proj-name" required placeholder="Örn: Coddur, BorsaBot, MobilApp" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-500" />
         </div>
-      </div>
-
-      <div class="tabs">
-        <button class="tab active" data-tab="warroom">Ajan Sohbet Odası (Prompt → Cevap)</button>
-        <button class="tab" data-tab="todos">Baş Komutan TODO</button>
-        <button class="tab" data-tab="logs">Canlı Log</button>
-      </div>
-
-      <div id="pane-warroom"></div>
-      <div id="pane-todos" style="display:none;"></div>
-      <div id="pane-logs" style="display:none;"><pre id="log-output" style="max-height:68vh;"></pre></div>
-    </section>
-
-    <!-- SAĞ SÜTUN: Yeni Hedef + Zincir & Sistem Promptları -->
-    <aside class="col">
-      <div class="card">
-        <div class="section-title"><span>Hedef Gönder</span></div>
-        <label for="target-host">Çalışma Makinesi</label>
-        <select id="target-host">
-          <option value="local">Bu Makine (Local)</option>
-          <option value="windows_5060">Windows 5060 PC (Otonom Başlat + Gönder)</option>
-        </select>
-
-        <label for="repo-url">GitHub Repo Linki</label>
-        <input id="repo-url" placeholder="https://github.com/tufankoc/coddur" />
-
-        <label for="goal">Ana Hedef (İstenen Son Çıktı)</label>
-        <textarea id="goal" placeholder="Örn: Birim testlerini genişlet ve README'yi güncelle..."></textarea>
-
-        <label for="test-cmd">Test Komutu (Kabul Kriteri)</label>
-        <input id="test-cmd" value="pytest -q" />
-
-        <label for="workspace">Çalışma Dizini (opsiyonel)</label>
-        <input id="workspace" placeholder="Boşsa otomatik workspaces/<proje>" />
-
-        <div class="actions">
-          <button class="primary" id="btn-send">Gönder & Başlat</button>
-          <button id="btn-queue">Kuyruğa Ekle</button>
+        <div>
+          <label class="block text-xs font-medium text-zinc-300 mb-1">GitHub Repo Linki <span class="text-red-400">*</span></label>
+          <input id="m-proj-repo" required placeholder="https://github.com/tufankoc/..." class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-sm font-mono text-white focus:outline-none focus:border-indigo-500" />
         </div>
-      </div>
-
-      <div class="card">
-        <div class="section-title">
-          <span>Ajan Zinciri & Fallback</span>
-          <span class="meta">Boş prompt = varsayılan</span>
+        <div>
+          <label class="block text-xs font-medium text-zinc-300 mb-1">Açıklama <span class="text-zinc-500">(opsiyonel)</span></label>
+          <textarea id="m-proj-desc" rows="2" placeholder="Projenin amacı, mimari notları veya sınırları..." class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"></textarea>
         </div>
-        <div id="pipeline-editor"></div>
-      </div>
-    </aside>
-  </main>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-medium text-zinc-300 mb-1">Varsayılan Test Komutu</label>
+            <input id="m-proj-test" value="uv run pytest -q" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-zinc-300 mb-1">Hedef Makine</label>
+            <select id="m-proj-host" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500">
+              <option value="windows_5060">Windows 5060 PC</option>
+              <option value="local">Bu Makine (Local)</option>
+            </select>
+          </div>
+        </div>
+        <div class="pt-3 border-t border-white/10 flex justify-end gap-2.5">
+          <button type="button" id="btn-cancel-proj-modal" class="px-4 py-2 rounded-xl text-xs font-medium text-zinc-300 hover:bg-white/5">Vazgeç</button>
+          <button type="submit" class="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm">Projeyi Oluştur</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <script src="/static/app.js"></script>
 </body>

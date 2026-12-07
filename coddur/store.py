@@ -36,6 +36,7 @@ class TaskStore:
                 CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
                     repo_url TEXT DEFAULT '',
                     branch TEXT DEFAULT 'main',
                     workspace TEXT NOT NULL,
@@ -86,6 +87,9 @@ class TaskStore:
                 """
             )
             # Eski şemadan gelen veritabanları için güvenli kolon ekleme
+            pcols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
+            if "description" not in pcols:
+                conn.execute("ALTER TABLE projects ADD COLUMN description TEXT DEFAULT ''")
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
             for col, ddl in [
                 ("project_id", "TEXT DEFAULT ''"),
@@ -100,6 +104,7 @@ class TaskStore:
         self,
         name: str,
         workspace: str,
+        description: str = "",
         repo_url: str = "",
         branch: str = "main",
         test_cmd: str = "pytest -q",
@@ -113,12 +118,13 @@ class TaskStore:
             conn.execute(
                 """
                 INSERT INTO projects
-                    (id, name, repo_url, branch, workspace, test_cmd, target_host, max_fix_cycles, pipeline, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, name, description, repo_url, branch, workspace, test_cmd, target_host, max_fix_cycles, pipeline, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     proj_id,
                     name,
+                    description,
                     repo_url,
                     branch,
                     workspace,
@@ -154,6 +160,7 @@ class TaskStore:
         return {
             "id": row["id"],
             "name": row["name"],
+            "description": row["description"] if "description" in row.keys() else "",
             "repo_url": row["repo_url"],
             "branch": row["branch"],
             "workspace": row["workspace"],
