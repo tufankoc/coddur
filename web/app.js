@@ -59,6 +59,7 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
     document.querySelectorAll(".view-pane").forEach((p) => p.classList.add("hidden"));
     document.getElementById(`view-${view}`).classList.remove("hidden");
     if (view === "lmstudio") loadLMInventory();
+    if (view === "images") loadImageStatus();
   });
 });
 
@@ -673,6 +674,84 @@ document.getElementById("btn-advisor").addEventListener("click", async () => {
   alert("Dış danışman paketi panoya kopyalandı.");
 });
 
+async function loadImageStatus() {
+  try {
+    const st = await fetchJSON("/api/images/status");
+    const norm = st.models.normal;
+    const unc = st.models.uncensored;
+    const readyCount = (norm.ready ? 1 : 0) + (unc.ready ? 1 : 0);
+
+    const navBadge = document.getElementById("nav-img-badge");
+    if (navBadge) {
+      navBadge.textContent = `${readyCount}/2`;
+      navBadge.className = readyCount === 2
+        ? "text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300"
+        : "text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300";
+    }
+
+    const setBadge = (id, m) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = m.ready ? `● HAZIR (${m.size_gb} GB)` : `İndiriliyor (${m.size_gb} GB)`;
+      el.className = m.ready
+        ? "text-xs font-mono px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+        : "text-xs font-mono px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30";
+    };
+    setBadge("img-normal-badge", norm);
+    setBadge("img-uncensored-badge", unc);
+
+    const logEl = document.getElementById("img-install-log");
+    if (logEl) logEl.textContent = (st.install_log || []).join("\n") || "Kurulum logu bekleniyor...";
+
+    const gal = document.getElementById("img-gallery");
+    if (gal) {
+      if (!st.images || !st.images.length) {
+        gal.innerHTML = '<div class="col-span-full text-xs text-zinc-500">Henüz üretilmiş görsel yok.</div>';
+      } else {
+        gal.innerHTML = st.images
+          .map(
+            (img) => `
+            <div class="rounded-2xl overflow-hidden bg-zinc-900 border border-white/10">
+              <img src="/api/images/file/${encodeURIComponent(img.filename)}" class="w-full h-56 object-cover bg-zinc-950" loading="lazy" />
+              <div class="px-3 py-2 flex items-center justify-between text-[11px] font-mono text-zinc-400">
+                <span class="truncate">${escapeHtml(img.filename)}</span>
+                <span>${img.size_kb} KB</span>
+              </div>
+            </div>`
+          )
+          .join("");
+      }
+    }
+  } catch (e) {
+    console.error("image status err:", e);
+  }
+}
+
+on("btn-refresh-img", "click", loadImageStatus);
+on("btn-gen-img", "click", async () => {
+  const prompt = document.getElementById("img-prompt").value.trim();
+  if (!prompt) return;
+  const mode = document.getElementById("img-mode").value;
+  const [w, h] = document.getElementById("img-size").value.split("x").map(Number);
+  const btn = document.getElementById("btn-gen-img");
+  btn.disabled = true;
+  btn.textContent = "5060 üretiyor (VRAM boşaltılıp çiziliyor)...";
+  try {
+    const res = await fetchJSON(
+      "/api/images/generate",
+      { method: "POST", body: JSON.stringify({ prompt, mode, width: w, height: h }) },
+      310000
+    );
+    alert(`Görsel üretildi (${Math.round(res.duration_ms / 1000)} sn): ${res.filename}`);
+    await loadImageStatus();
+  } catch (e) {
+    alert("Görsel üretim hatası: " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "5060'ta Görsel Üret";
+  }
+});
+
 async function init() {
   try {
     const { pipeline } = await fetchJSON("/api/pipeline/defaults");
@@ -687,6 +766,7 @@ async function init() {
     loadWarRoomMessages(),
     loadWindowsStatus(),
     loadLMInventory(),
+    loadImageStatus(),
   ]);
   if (currentPipeline.length) {
     renderPipelineEditor(currentPipeline);

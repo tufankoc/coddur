@@ -78,6 +78,15 @@
           </svg>
           Ajan Zinciri & Promptlar
         </button>
+        <button data-view="images" class="nav-btn w-full flex items-center justify-between px-3 py-2 text-sm font-medium rounded-lg text-zinc-400 hover:bg-white/5 hover:text-white transition">
+          <span class="flex items-center gap-3">
+            <svg class="w-4 h-4 text-pink-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/>
+            </svg>
+            Görsel Üretici (T2I)
+          </span>
+          <span id="nav-img-badge" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">—</span>
+        </button>
       </nav>
 
       <!-- Projeler Listesi -->
@@ -301,6 +310,69 @@
         </div>
         <div id="pipeline-editor" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
       </section>
+
+      <!-- GÖRÜNÜM 4: YEREL GÖRSEL ÜRETİCİ (TEXT-TO-IMAGE) -->
+      <section id="view-images" class="view-pane hidden flex-1 overflow-y-auto p-5 space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-base font-semibold text-white">Yerel Görsel Üretici (RTX 5060 • Text-to-Image)</h2>
+            <p class="text-xs text-zinc-400">Normal (FLUX.1-schnell) ve Sansürsüz (Juggernaut-XL v9) yerel görsel üretimi.</p>
+          </div>
+          <button id="btn-refresh-img" class="px-3 py-1.5 rounded-xl text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-white transition">Durumu Yenile</button>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4 flex items-center justify-between">
+            <div>
+              <div class="text-xs font-semibold text-white">Normal (Web / UI / Tipografi)</div>
+              <div class="text-[11px] font-mono text-zinc-400 mt-0.5">FLUX.1-schnell (GGUF Q4_K_S)</div>
+            </div>
+            <span id="img-normal-badge" class="text-xs font-mono px-2.5 py-1 rounded-full bg-zinc-800 text-zinc-400">kontrol...</span>
+          </div>
+          <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4 flex items-center justify-between">
+            <div>
+              <div class="text-xs font-semibold text-white">Sansürsüz (Sıfır Filtre)</div>
+              <div class="text-[11px] font-mono text-zinc-400 mt-0.5">Juggernaut-XL v9 (Uncensored)</div>
+            </div>
+            <span id="img-uncensored-badge" class="text-xs font-mono px-2.5 py-1 rounded-full bg-zinc-800 text-zinc-400">kontrol...</span>
+          </div>
+        </div>
+
+        <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4 space-y-3">
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">
+            <div class="lg:col-span-7">
+              <label class="block text-[11px] font-medium text-zinc-400 mb-1">Görsel Promptu (İngilizce önerilir)</label>
+              <textarea id="img-prompt" rows="2" placeholder="Minimalist dark mode hero illustration for a developer portfolio, sleek glassmorphism, cyan accent lighting..." class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-pink-500"></textarea>
+            </div>
+            <div class="lg:col-span-5 grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Model Modu</label>
+                <select id="img-mode" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white">
+                  <option value="normal">Normal (FLUX.1-schnell)</option>
+                  <option value="uncensored">Sansürsüz (Juggernaut XL)</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Boyut</label>
+                <select id="img-size" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white">
+                  <option value="1024x1024">1024×1024 (Kare)</option>
+                  <option value="1280x768">1280×768 (Web Hero)</option>
+                  <option value="768x1280">768×1280 (Dikey)</option>
+                </select>
+              </div>
+              <div class="col-span-2">
+                <button id="btn-gen-img" class="w-full py-2 px-4 rounded-xl text-xs font-semibold bg-pink-500 hover:bg-pink-400 text-zinc-950 transition">5060'ta Görsel Üret</button>
+              </div>
+            </div>
+          </div>
+          <details>
+            <summary class="text-xs text-zinc-400 cursor-pointer">Kurulum / İndirme Logu (5060)</summary>
+            <pre id="img-install-log" class="mt-2 rounded-xl bg-zinc-950 border border-white/5 p-3 text-[11px] font-mono text-zinc-400 max-h-40 overflow-y-auto"></pre>
+          </details>
+        </div>
+
+        <div id="img-gallery" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"></div>
+      </section>
     </div>
   </div>
 
@@ -337,6 +409,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

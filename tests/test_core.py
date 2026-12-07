@@ -302,4 +302,20 @@ def test_group_todos_by_model_minimizes_vram_swaps() -> None:
     assert [t["index"] for t in grouped[1][2]] == [2, 4]
 
 
+def test_image_gen_commands_normal_and_uncensored(tmp_path: Path) -> None:
+    from coddur.image_gen import build_sd_command
+
+    sd = Path("sd-cli.exe")
+    out = tmp_path / "out.png"
+    cmd_flux = build_sd_command(sd, "modern hero banner", out, mode="normal", width=1280, height=768)
+    assert "--diffusion-model" in cmd_flux
+    assert any("flux1-schnell-Q4_K_S.gguf" in c for c in cmd_flux)
+    assert "--steps" in cmd_flux and "4" in cmd_flux
+
+    cmd_jugg = build_sd_command(sd, "portrait art", out, mode="uncensored", width=1024, height=1024)
+    assert "-m" in cmd_jugg
+    assert any("Juggernaut-XL_v9" in c for c in cmd_jugg)
+    assert "20" in cmd_jugg
+
+
 

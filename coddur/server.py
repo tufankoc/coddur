@@ -18,6 +18,7 @@ from coddur.config import (
     load_config,
 )
 from coddur.engine import PipelineEngine
+from coddur.image_gen import GENERATED_DIR, generate_image, get_image_status
 from coddur.orchestrator import CoddurOrchestrator, build_external_advisor_packet
 from coddur.pipeline import load_default_pipeline, merge_pipeline_with_defaults
 from coddur.remote import WindowsNodeController
@@ -46,6 +47,15 @@ class LMModelActionRequest(BaseModel):
 
 class LMSettingsRequest(BaseModel):
     auto_vram_swap: bool
+
+
+class ImageGenerateRequest(BaseModel):
+    prompt: str = Field(..., min_length=2)
+    mode: str = "normal"  # "normal" (FLUX.1-schnell) | "uncensored" (Juggernaut-XL)
+    width: int = 1024
+    height: int = 1024
+    negative_prompt: str = ""
+    unload_llm_first: bool = True
 
 
 class UpdatePipelineRequest(BaseModel):
@@ -222,6 +232,61 @@ def create_app() -> FastAPI:
     async def lmstudio_settings(req: LMSettingsRequest) -> dict:
         config.lmstudio.auto_vram_swap = req.auto_vram_swap
         return {"ok": True, "auto_vram_swap": config.lmstudio.auto_vram_swap}
+
+    # --- Yerel Text-to-Image (FLUX.1-schnell Normal + Juggernaut-XL Sansürsüz) ---
+    @app.get("/api/images/status")
+    async def images_status(target: str = "auto") -> dict:
+        if target != "local" and os.name != "nt":
+            try:
+                async with httpx.AsyncClient(timeout=6.0) as client:
+                    r = await client.get(f"{windows_node.coddur_url}/api/images/status?target=local")
+                    if r.status_code == 200:
+                        data = r.json()
+                        data["source"] = "windows_5060"
+                        return data
+            except Exception:
+                pass
+        data = await asyncio.to_thread(get_image_status)
+        data["source"] = "local"
+        return data
+
+    @app.post("/api/images/generate")
+    async def images_generate(req: ImageGenerateRequest) -> dict:
+        if os.name != "nt":
+            try:
+                return await asyncio.to_thread(
+                    windows_node.forward_task, "/api/images/generate", req.model_dump(), 320.0
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Windows 5060 görsel üretim hatası: {exc}") from exc
+        try:
+            mode = "uncensored" if req.mode == "uncensored" else "normal"
+            return await asyncio.to_thread(
+                generate_image,
+                req.prompt,
+                mode,
+                req.width,
+                req.height,
+                req.negative_prompt,
+                None,
+                req.unload_llm_first,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/images/file/{filename}")
+    async def images_file(filename: str):
+        safe_name = os.path.basename(filename)
+        local_path = GENERATED_DIR / safe_name
+        if local_path.exists():
+            return FileResponse(local_path, media_type="image/png")
+        if os.name != "nt":
+            from fastapi.responses import Response
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                r = await client.get(f"{windows_node.coddur_url}/api/images/file/{safe_name}")
+                if r.status_code == 200:
+                    return Response(content=r.content, media_type="image/png")
+        raise HTTPException(status_code=404, detail="Görsel bulunamadı")
 
     @app.get("/api/profiles")
     async def list_profiles() -> dict:
