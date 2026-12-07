@@ -268,6 +268,18 @@ def create_app() -> FastAPI:
         stopped_eng = engine.request_stop(task_id)
         return {"stopped": stopped_orch or stopped_eng, "task_id": task_id}
 
+    @app.get("/api/tasks/{task_id}/messages")
+    async def task_messages(task_id: str) -> dict:
+        return {"messages": store.list_agent_messages(task_id=task_id)}
+
+    @app.get("/api/projects/{project_id}/messages")
+    async def project_messages(project_id: str) -> dict:
+        return {"messages": store.list_agent_messages(project_id=project_id)}
+
+    @app.get("/api/messages")
+    async def all_messages() -> dict:
+        return {"messages": store.list_agent_messages(limit=80)}
+
     @app.get("/api/tasks/{task_id}/advisor-packet")
     async def advisor_packet(task_id: str) -> dict:
         task = store.get_task(task_id)

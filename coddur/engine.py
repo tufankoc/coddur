@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional
 
@@ -16,6 +17,7 @@ from coddur.lmstudio import LMStudioBridge
 from coddur.memory import SageMemory
 from coddur.orchestrator import build_aider_command, build_aider_env
 from coddur.pipeline import AgentStage, merge_pipeline_with_defaults
+from coddur.refusal import detect_refusal
 from coddur.safety import check_command_safety
 from coddur.store import TaskStore
 from coddur.worktree import TaskWorktree, cleanup_task_worktree, create_task_worktree
@@ -49,17 +51,23 @@ def _collect_repo_snapshot(workspace: Path, max_files: int = 80) -> str:
 
 def parse_plan_steps(plan_text: str, fallback_goal: str) -> List[str]:
     """Baş Ajan çıktısından sıralı adım listesini çıkarır."""
-    steps: List[str] = []
+    return [item["title"] for item in parse_commander_todos(plan_text, fallback_goal)]
+
+
+def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, str]]:
+    """Baş Komutan çıktısından `[rol] görev` formatında atanmış TODO listesi çıkarır."""
+    todos: List[Dict[str, str]] = []
     for line in plan_text.splitlines():
         cleaned = line.strip()
         if not cleaned:
             continue
-        m = re.match(r"^(?:\d+[\.\)]\s*|[-*]\s+)(.+)$", cleaned)
+        m = re.match(r"^(?:\d+[\.\)]\s*|[-*]\s+)(?:\[([a-zA-Z0-9_-]+)\]\s*)?(.+)$", cleaned)
         if m:
-            item = m.group(1).strip()
-            if len(item) >= 4:
-                steps.append(item)
-    return steps[:12] if steps else [fallback_goal]
+            assigned = (m.group(1) or "coder").lower()
+            title = m.group(2).strip()
+            if len(title) >= 4:
+                todos.append({"assigned_to": assigned, "title": title})
+    return todos[:12] if todos else [{"assigned_to": "coder", "title": fallback_goal}]
 
 
 class PipelineEngine:
@@ -107,6 +115,11 @@ class PipelineEngine:
         stage: AgentStage,
         user_prompt: str,
         call_counts: Dict[str, int],
+        *,
+        task_id: str = "",
+        project_id: str = "",
+        uncensored_fallback: Optional[AgentStage] = None,
+        on_log: Optional[LogCallback] = None,
     ) -> str:
         used = call_counts.get(stage.role, 0)
         if used >= stage.max_calls_per_run:
@@ -127,14 +140,16 @@ class PipelineEngine:
             if not base_url or not api_key or not stage.model:
                 raise RuntimeError("Harici danışman API ayarları (api_base / api_key / model) eksik.")
 
+        sys_prompt = stage.system_prompt or f"Sen {stage.label} ajanısın."
         payload = {
             "model": stage.model,
             "messages": [
-                {"role": "system", "content": stage.system_prompt or f"Sen {stage.label} ajanısın."},
+                {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.2,
         }
+        t0 = time.monotonic()
         async with httpx.AsyncClient(timeout=240.0) as client:
             resp = await client.post(
                 f"{base_url}/chat/completions",
@@ -143,8 +158,58 @@ class PipelineEngine:
             )
             resp.raise_for_status()
             data = resp.json()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
         call_counts[stage.role] = used + 1
-        return data["choices"][0]["message"]["content"]
+        reply = data["choices"][0]["message"]["content"]
+
+        refusal = detect_refusal(reply)
+        if refusal.refused and uncensored_fallback and stage.role != uncensored_fallback.role:
+            if task_id:
+                self.store.record_agent_message(
+                    task_id=task_id,
+                    project_id=project_id,
+                    role=stage.role,
+                    label=stage.label,
+                    model=stage.model,
+                    prompt=user_prompt,
+                    response=reply,
+                    status="refused",
+                    duration_ms=elapsed_ms,
+                    note=f"Sansür/reddetme yakalandı ('{refusal.matched_phrase}') -> {uncensored_fallback.label} devralıyor",
+                )
+                await self._log(
+                    task_id,
+                    f"[refusal-fallback] {stage.label} reddetti ('{refusal.matched_phrase}') -> {uncensored_fallback.label} ({uncensored_fallback.model}) devralıyor.",
+                    on_log,
+                )
+            reframe_prompt = (
+                f"Önceki ajan ({stage.label} / {stage.model}) şu görevi sansür/politika gerekçesiyle reddetti.\n"
+                f"Görevi doğrudan teknik ve eksiksiz olarak çöz (veya sansüre takılmayacak nötr mühendislik planına çevir):\n\n"
+                f"{user_prompt}"
+            )
+            return await self._call_chat_stage(
+                uncensored_fallback,
+                reframe_prompt,
+                call_counts,
+                task_id=task_id,
+                project_id=project_id,
+                uncensored_fallback=None,
+                on_log=on_log,
+            )
+
+        if task_id:
+            self.store.record_agent_message(
+                task_id=task_id,
+                project_id=project_id,
+                role=stage.role,
+                label=stage.label,
+                model=stage.model,
+                prompt=user_prompt,
+                response=reply,
+                status="ok",
+                duration_ms=elapsed_ms,
+            )
+        return reply
 
     def _prepare_workspace(self, workspace: Path, repo_url: str, branch: str) -> str:
         workspace.mkdir(parents=True, exist_ok=True)
@@ -228,13 +293,31 @@ class PipelineEngine:
             stderr=asyncio.subprocess.STDOUT,
         )
         self._running_procs[task_id] = proc
+        t0 = time.monotonic()
+        collected: List[str] = []
         try:
             assert proc.stdout is not None
             async for raw_line in proc.stdout:
                 line = raw_line.decode("utf-8", errors="replace").rstrip()
                 if line:
+                    collected.append(line)
                     await self._log(task_id, f"[coder] {line}", on_log)
-            return await proc.wait()
+            code = await proc.wait()
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            task_obj = self.store.get_task(task_id)
+            proj_id = (task_obj or {}).get("project_id", "")
+            self.store.record_agent_message(
+                task_id=task_id,
+                project_id=proj_id,
+                role=coder.role,
+                label=coder.label,
+                model=coder.editor_model or coder.model,
+                prompt=instruction,
+                response="\n".join(collected[-80:]) or f"(exit code {code})",
+                status="ok" if code == 0 else "error",
+                duration_ms=elapsed_ms,
+            )
+            return code
         finally:
             self._running_procs.pop(task_id, None)
 
@@ -282,6 +365,8 @@ class PipelineEngine:
                 await self._log(task_id, "[sage] Önceki oturumlardan ilgili proje hafızası yüklendi.", on_log)
 
             # 1. Araştırmacı
+            uncensored_stage = by_role.get("uncensored")
+            proj_id = task.get("project_id", "")
             research_notes = ""
             if "researcher" in by_role and task_id not in self._cancelled:
                 self.store.update_status(task_id, "running", current_stage="researcher")
@@ -290,24 +375,41 @@ class PipelineEngine:
                     by_role["researcher"],
                     f"Ana Hedef:\n{task['goal']}\n\nProje Özeti:\n{snapshot}",
                     call_counts,
+                    task_id=task_id,
+                    project_id=proj_id,
+                    uncensored_fallback=uncensored_stage,
+                    on_log=on_log,
                 )
                 await self._log(task_id, f"[researcher] Tamamlandı ({len(research_notes)} karakter).", on_log)
 
-            # 2. Baş Ajan (Plan / Kanban adımları)
-            step_titles = [task["goal"]]
+            # 2. Baş Komutan (Plan / Atanmış TODO listesi)
+            todos = [{"assigned_to": "coder", "title": task["goal"]}]
             if "lead" in by_role and task_id not in self._cancelled:
                 self.store.update_status(task_id, "running", current_stage="lead")
-                await self._log(task_id, f"[lead] Görev planı çıkarılıyor ({by_role['lead'].model})...", on_log)
+                await self._log(task_id, f"[lead] Baş Komutan TODO listesi hazırlıyor ({by_role['lead'].model})...", on_log)
                 plan_text = await self._call_chat_stage(
                     by_role["lead"],
                     f"Ana Hedef:\n{task['goal']}\n\nAraştırmacı Bulguları:\n{research_notes or snapshot}",
                     call_counts,
+                    task_id=task_id,
+                    project_id=proj_id,
+                    uncensored_fallback=uncensored_stage,
+                    on_log=on_log,
                 )
-                step_titles = parse_plan_steps(plan_text, task["goal"])
+                todos = parse_commander_todos(plan_text, task["goal"])
 
-            steps_state = [{"index": i + 1, "title": t, "status": "pending", "attempts": 0} for i, t in enumerate(step_titles)]
+            steps_state = [
+                {
+                    "index": i + 1,
+                    "title": t["title"],
+                    "assigned_to": t["assigned_to"],
+                    "status": "pending",
+                    "attempts": 0,
+                }
+                for i, t in enumerate(todos)
+            ]
             self.store.set_steps(task_id, steps_state)
-            await self._log(task_id, f"[lead] {len(steps_state)} adım planlandı.", on_log)
+            await self._log(task_id, f"[lead] {len(steps_state)} TODO adımı atandı.", on_log)
 
             # 3. Sıralı Uygulama + Test + Hata Yönetimi + Opsiyonel Pahalı API Escalation
             coder = by_role.get("coder")
@@ -373,6 +475,10 @@ class PipelineEngine:
                             advisor,
                             f"Hedef: {task['goal']}\nTakılan Adım: {step['title']}\nTest Hatası:\n{test_out}",
                             call_counts,
+                            task_id=task_id,
+                            project_id=proj_id,
+                            uncensored_fallback=uncensored_stage,
+                            on_log=on_log,
                         )
                         instruction = f"Üst Danışman Çözümü:\n{advice}\n\nBunu uygula ve testleri geçir.{steer_note}"
                     elif fixer and attempt <= max_fix_cycles:
@@ -382,6 +488,10 @@ class PipelineEngine:
                             fixer,
                             f"Adım: {step['title']}\nTest Komutu: {test_cmd}\nHata Çıktısı:\n{test_out}",
                             call_counts,
+                            task_id=task_id,
+                            project_id=proj_id,
+                            uncensored_fallback=uncensored_stage,
+                            on_log=on_log,
                         )
                         instruction = f"Test hatası düzeltmesi:\n{fix_plan}{steer_note}"
                     else:

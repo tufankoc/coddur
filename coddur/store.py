@@ -67,6 +67,24 @@ class TaskStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS agent_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    project_id TEXT DEFAULT '',
+                    role TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    response TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    duration_ms INTEGER DEFAULT 0,
+                    note TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             # Eski şemadan gelen veritabanları için güvenli kolon ekleme
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
             for col, ddl in [
@@ -227,6 +245,84 @@ class TaskStore:
                 "UPDATE tasks SET logs = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(logs, ensure_ascii=False), _utc_now(), task_id),
             )
+
+    # --- Şeffaf Ajan Konuşma Odası (Project War Room / Trace) ---
+    def record_agent_message(
+        self,
+        task_id: str,
+        project_id: str,
+        role: str,
+        label: str,
+        model: str,
+        prompt: str,
+        response: str,
+        status: str = "ok",
+        duration_ms: int = 0,
+        note: str = "",
+    ) -> Dict[str, Any]:
+        now = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO agent_messages
+                    (task_id, project_id, role, label, model, prompt, response, status, duration_ms, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    project_id,
+                    role,
+                    label,
+                    model,
+                    prompt[:12000],
+                    response[:16000],
+                    status,
+                    duration_ms,
+                    note,
+                    now,
+                ),
+            )
+            msg_id = int(cur.lastrowid or 0)
+        return {
+            "id": msg_id,
+            "task_id": task_id,
+            "project_id": project_id,
+            "role": role,
+            "label": label,
+            "model": model,
+            "prompt": prompt[:12000],
+            "response": response[:16000],
+            "status": status,
+            "duration_ms": duration_ms,
+            "note": note,
+            "created_at": now,
+        }
+
+    def list_agent_messages(
+        self,
+        task_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            if task_id:
+                rows = conn.execute(
+                    "SELECT * FROM agent_messages WHERE task_id = ? ORDER BY id ASC LIMIT ?",
+                    (task_id, limit),
+                ).fetchall()
+            elif project_id:
+                rows = conn.execute(
+                    "SELECT * FROM agent_messages WHERE project_id = ? ORDER BY id DESC LIMIT ?",
+                    (project_id, limit),
+                ).fetchall()
+                rows = list(reversed(rows))
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM agent_messages ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                rows = list(reversed(rows))
+        return [dict(r) for r in rows]
 
     @staticmethod
     def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:

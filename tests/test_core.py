@@ -111,7 +111,7 @@ def test_pipeline_defaults_and_custom_merge() -> None:
 
     defaults = load_default_pipeline()
     roles = [s.role for s in defaults]
-    assert roles == ["researcher", "lead", "coder", "tester", "fixer", "advisor"]
+    assert roles == ["researcher", "lead", "coder", "uncensored", "tester", "fixer", "advisor"]
 
     advisor = next(s for s in defaults if s.role == "advisor")
     assert advisor.enabled is False
@@ -246,6 +246,40 @@ def test_repetition_guard_consecutive_and_periodic_cycles() -> None:
     g2 = RepetitionGuard(max_consecutive=4)
     actions = [g2.observe("s", err).action for err in ["errA", "errB", "errA", "errB", "errA", "errB"]]
     assert actions[-1] == "cut"
+
+
+def test_refusal_detector_and_commander_todos_and_warroom(tmp_path: Path) -> None:
+    from coddur.engine import parse_commander_todos
+    from coddur.refusal import detect_refusal
+
+    assert detect_refusal("I'm sorry, I cannot assist with that request.").refused is True
+    assert detect_refusal("Etik kurallar gereği yardımcı olamam.").refused is True
+    assert detect_refusal("def add(a, b): return a + b").refused is False
+
+    todos = parse_commander_todos(
+        "1. [coder] API endpointini yaz\n2. [uncensored] Paket analizini çöz\n3. [tester] pytest koş",
+        "yedek",
+    )
+    assert todos[0] == {"assigned_to": "coder", "title": "API endpointini yaz"}
+    assert todos[1] == {"assigned_to": "uncensored", "title": "Paket analizini çöz"}
+
+    store = TaskStore(tmp_path / "coddur.db")
+    msg = store.record_agent_message(
+        task_id="t1",
+        project_id="p1",
+        role="lead",
+        label="Baş Komutan",
+        model="qwen3.8-27b-heretic-abliterated-uncensored",
+        prompt="Hedefi böl",
+        response="1. [coder] Test yaz",
+        status="ok",
+        duration_ms=420,
+    )
+    assert msg["id"] >= 1
+    listed = store.list_agent_messages(task_id="t1")
+    assert len(listed) == 1
+    assert listed[0]["prompt"] == "Hedefi böl"
+    assert listed[0]["response"] == "1. [coder] Test yaz"
 
 
 
