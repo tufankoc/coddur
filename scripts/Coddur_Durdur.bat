@@ -1,9 +1,9 @@
 @echo off
 chcp 65001 >nul
-title Coddur - 5060 Tam Durdur & VRAM Bosalt
+title Coddur - 5060 Tam Durdur ^& VRAM Bosalt
 
 echo ==================================================
-echo   CODDUR DURDURULUYOR & 5060 VRAM BOSALTILIYOR
+echo   CODDUR DURDURULUYOR ^& 5060 VRAM BOSALTILIYOR
 echo ==================================================
 
 echo [1/4] Coddur sunucusu (port 8420) kapatiliyor...

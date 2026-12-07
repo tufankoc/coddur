@@ -151,6 +151,21 @@
         <!-- Görünür Bildirim / Hata Şeridi -->
         <div id="toast-bar" class="hidden rounded-xl px-4 py-2.5 text-xs font-medium border"></div>
 
+        <!-- Açık Proje Özeti (proje seçilince görünür) -->
+        <div id="project-banner" class="hidden rounded-2xl bg-gradient-to-r from-indigo-500/10 via-zinc-900/70 to-zinc-900/80 border border-indigo-500/25 p-4">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">Açık Proje</span>
+                <h2 id="project-banner-name" class="text-sm font-semibold text-white truncate">—</h2>
+                <span id="project-banner-host" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">—</span>
+              </div>
+              <p id="project-banner-brief" class="text-[11px] text-zinc-400 mt-2 whitespace-pre-line line-clamp-4">Gereklilik girilmemiş. ✎ ile düzenleyin.</p>
+            </div>
+            <button id="btn-run-project-banner" class="shrink-0 px-3 py-2 rounded-xl text-xs font-semibold bg-lime-500 hover:bg-lime-400 text-zinc-950 transition">▶ Projeyi Çalıştır</button>
+          </div>
+        </div>
+
         <!-- Hızlı Görev Gönderim Çubuğu + Doğrudan Model & Mod Seçimi -->
         <div class="rounded-2xl bg-zinc-900/80 border border-white/10 p-4 shadow-sm space-y-3">
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">
@@ -460,8 +475,13 @@
           <textarea id="m-proj-desc" rows="2" placeholder="Örn: Kişisel finans takip paneli" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"></textarea>
         </div>
         <div>
-          <label class="block text-xs font-medium text-zinc-300 mb-1">Proje Gereklilikleri <span class="text-zinc-500">(ajanlar bu liste bitene kadar zincirleme çalışır)</span></label>
-          <textarea id="m-proj-brief" rows="5" placeholder="Örn:&#10;- Kullanıcı kaydı ve giriş (JWT)&#10;- Gelir/gider ekleme, kategori ve tarih filtresi&#10;- Aylık özet grafiği&#10;- Tüm uçlar için pytest testleri" class="w-full rounded-xl bg-zinc-950 border border-indigo-500/40 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-400"></textarea>
+          <label class="block text-xs font-medium text-zinc-300 mb-1">Proje Gereklilikleri <span class="text-zinc-500">(tek tek ekleyin; ajanlar hepsi bitene kadar çalışır)</span></label>
+          <div id="brief-chips" class="flex flex-wrap gap-1.5 mb-2"></div>
+          <div class="flex gap-2 mb-2">
+            <input id="m-proj-brief-input" placeholder="Örn: JWT ile giriş yapılsın ve Enter'a basın" class="flex-1 rounded-xl bg-zinc-950 border border-indigo-500/40 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-400" />
+            <button type="button" id="btn-add-brief-item" class="px-3 py-2 rounded-xl text-xs font-semibold bg-indigo-600/80 hover:bg-indigo-500 text-white transition">+ Ekle</button>
+          </div>
+          <textarea id="m-proj-brief" rows="4" placeholder="Her satır bir gereklilik. Örn:&#10;- Kullanıcı kaydı ve giriş (JWT)&#10;- Gelir/gider ekleme ve kategori filtresi&#10;- Tüm uçlar için pytest testleri" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"></textarea>
           <p class="text-[11px] text-zinc-500 mt-1">Her madde tamamlanana kadar Baş Komutan yeni TODO'lar üretir; testler + kabul hakemi onaylayınca proje biter.</p>
         </div>
         <div>
@@ -478,6 +498,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

@@ -317,6 +317,7 @@ function openProjModal(project = null) {
   document.getElementById("m-proj-name").value = project?.name || "";
   document.getElementById("m-proj-desc").value = project?.description || "";
   document.getElementById("m-proj-brief").value = project?.brief || "";
+  renderBriefChips();
   document.getElementById("m-proj-name").dataset.edited = project ? "1" : "";
   document.getElementById("m-proj-autostart").checked = !project;
   const title = document.querySelector("#proj-modal h3");
@@ -329,6 +330,61 @@ function openProjModal(project = null) {
 function closeProjModal() {
   document.getElementById("proj-modal").classList.add("hidden");
 }
+
+// --- Proje Gereklilikleri: satır satır ekleme / silme ---
+function parseBriefLines(text) {
+  return String(text || "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*[-*•]\s*/, "").trim())
+    .filter(Boolean);
+}
+
+function renderBriefChips() {
+  const host = document.getElementById("brief-chips");
+  const ta = document.getElementById("m-proj-brief");
+  if (!host || !ta) return;
+  const items = parseBriefLines(ta.value);
+  host.innerHTML =
+    items
+      .map(
+        (item, i) => `
+      <span class="inline-flex items-center gap-1.5 text-[11px] px-2 py-1 rounded-lg bg-indigo-500/10 border border-indigo-500/30 text-indigo-200 max-w-full">
+        <span class="truncate">${escapeHtml(item)}</span>
+        <button type="button" data-remove-brief="${i}" title="Kaldır" class="shrink-0 text-indigo-300/70 hover:text-white">✕</button>
+      </span>`
+      )
+      .join("") || '<span class="text-[11px] text-zinc-500">Henüz gereklilik yok.</span>';
+  host.querySelectorAll("[data-remove-brief]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const lines = parseBriefLines(ta.value);
+      lines.splice(Number(btn.dataset.removeBrief), 1);
+      ta.value = lines.map((l) => `- ${l}`).join("\n");
+      renderBriefChips();
+    })
+  );
+}
+
+function addBriefItem() {
+  const input = document.getElementById("m-proj-brief-input");
+  const ta = document.getElementById("m-proj-brief");
+  const value = (input?.value || "").trim();
+  if (!value || !ta) return;
+  const lines = parseBriefLines(ta.value);
+  if (!lines.includes(value)) lines.push(value);
+  ta.value = lines.map((l) => `- ${l}`).join("\n");
+  input.value = "";
+  renderBriefChips();
+  input.focus();
+}
+
+on("btn-add-brief-item", "click", addBriefItem);
+on("m-proj-brief-input", "keydown", (ev) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    addBriefItem();
+  }
+});
+on("m-proj-brief", "input", renderBriefChips);
 on("btn-toggle-sidebar", "click", () => {
   const sb = document.getElementById("sidebar");
   sb.classList.toggle("hidden");
@@ -418,6 +474,7 @@ async function runActiveProject() {
 }
 
 on("btn-run-project", "click", runActiveProject);
+on("btn-run-project-banner", "click", runActiveProject);
 
 // --- Sağlık, Windows 5060 & LM Studio Canlı Envanter ---
 async function loadHealth() {
@@ -698,9 +755,30 @@ function selectProject(projectId) {
   document.getElementById("test-cmd").value = proj.test_cmd || "auto";
   const hostSel = document.getElementById("target-host");
   if (hostSel && proj.target_host) hostSel.value = proj.target_host;
+
+  // Açık proje kartı
+  const banner = document.getElementById("project-banner");
+  if (banner) {
+    banner.classList.remove("hidden");
+    document.getElementById("project-banner-name").textContent = proj.name;
+    const hostLabel = proj.target_host === "local" ? "bu makine" : "5060 PC";
+    document.getElementById("project-banner-host").textContent = `${hostLabel} • ${proj.test_cmd || "auto"}`;
+    document.getElementById("project-banner-brief").textContent =
+      (proj.brief || "").trim() || "Gereklilik girilmemiş. ✎ ile düzenleyin.";
+  }
+
   if (proj.pipeline && proj.pipeline.length) renderPipelineEditor(proj.pipeline);
   renderProjectsList();
   loadWarRoomMessages();
+
+  // Projeyi "aç": savaş odasına geç ve mobil menüyü kapat
+  const warRoomBtn = document.querySelector('[data-view="warroom"]');
+  if (warRoomBtn) warRoomBtn.click();
+  const sidebar = document.getElementById("sidebar");
+  if (sidebar && window.innerWidth < 768) {
+    sidebar.classList.add("hidden");
+    sidebar.classList.remove("flex");
+  }
 }
 
 function renderProjectsList() {
@@ -1015,6 +1093,33 @@ async function watchTask(taskId) {
   };
 }
 
+async function rememberGoalInProject(proj, goal) {
+  if (!proj || !goal) return;
+  const normalized = goal.toLowerCase().trim();
+  if (!normalized) return;
+  if ((proj.brief || "").toLowerCase().includes(normalized)) return;
+  const lines = parseBriefLines(proj.brief);
+  if (lines.some((l) => l.toLowerCase().trim() === normalized)) return;
+  lines.push(goal.trim());
+  const brief = lines.map((l) => `- ${l}`).join("\n");
+  try {
+    const updated = await fetchJSON(`/api/projects/${proj.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ brief }),
+    });
+    Object.assign(proj, updated);
+    renderProjectsList();
+    if (activeProjectId === proj.id) {
+      const bannerBrief = document.getElementById("project-banner-brief");
+      if (bannerBrief) bannerBrief.textContent = brief;
+      document.getElementById("active-proj-desc").textContent = brief.split("\n")[0];
+    }
+    showToast("Hedef proje gerekliliklerine eklendi — sonraki turlarda hatırlanacak.", "info");
+  } catch (e) {
+    console.warn("brief update failed", e);
+  }
+}
+
 async function submitTask(startImmediately) {
   const mode = document.getElementById("task-mode").value || "pipeline";
   const proj = projectsCache.find((p) => p.id === activeProjectId);
@@ -1032,6 +1137,10 @@ async function submitTask(startImmediately) {
     showToast("Yazılım görevi için önce bir proje seçin veya '+ Yeni Proje' ile ekleyin.", "err");
     openProjModal();
     return;
+  }
+  // Verilen prompt sonraki turlarda hatırlansın: proje gerekliliklerine ekle
+  if (proj && mode !== "research") {
+    await rememberGoalInProject(proj, goal);
   }
   const payload = {
     goal,
