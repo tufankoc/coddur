@@ -277,19 +277,34 @@ class PipelineEngine:
         workspace.mkdir(parents=True, exist_ok=True)
         if repo_url.strip():
             if not (workspace / ".git").exists():
+                # Boş GitHub repolarında (henüz commit/branch yok) `-b main` hata verir;
+                # bu yüzden önce doğrudan klonla, gerekirse branch'e geç.
                 res = subprocess.run(
-                    ["git", "clone", "-b", branch or "main", repo_url.strip(), str(workspace)],
+                    ["git", "clone", repo_url.strip(), str(workspace)],
                     capture_output=True,
                     text=True,
                 )
                 if res.returncode != 0:
                     raise RuntimeError(f"Git clone başarısız: {res.stderr.strip()}")
+                has_head = subprocess.run(
+                    ["git", "-C", str(workspace), "rev-parse", "--verify", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                )
+                if has_head.returncode != 0:
+                    subprocess.run(
+                        ["git", "-C", str(workspace), "checkout", "-B", branch or "main"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    return f"Boş repo klonlandı ve `{branch or 'main'}` dalı hazırlandı: {repo_url}"
                 return f"Repo klonlandı: {repo_url}"
             fetch = subprocess.run(["git", "-C", str(workspace), "fetch", "origin", branch or "main"], capture_output=True, text=True)
             if fetch.returncode == 0:
                 subprocess.run(["git", "-C", str(workspace), "pull", "--ff-only", "origin", branch or "main"], capture_output=True, text=True)
                 return f"Repo güncellendi ({branch or 'main'})"
-            return "GitHub erişilemedi; yerel repo kopyasıyla devam ediliyor."
+            return "GitHub erişilemedi veya repo boş; yerel kopyayla devam ediliyor."
 
         if not (workspace / ".git").exists():
             subprocess.run(["git", "init"], cwd=str(workspace), capture_output=True, check=False)

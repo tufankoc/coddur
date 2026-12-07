@@ -245,7 +245,9 @@ def create_app() -> FastAPI:
         if not inferred_name:
             tail = req.repo_url.strip().rstrip("/").split("/")[-1]
             inferred_name = tail[:-4] if tail.endswith(".git") else (tail or "proje")
-        slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in inferred_name.lower()).strip("-") or "proje"
+        tr_map = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+        ascii_name = inferred_name.translate(tr_map)
+        slug = "".join(c if (c.isascii() and (c.isalnum() or c in "-_")) else "-" for c in ascii_name.lower()).strip("-") or "proje"
         workspace = req.workspace or str(DEFAULT_WORKSPACES_DIR / slug)
         merged = [s.model_dump() for s in merge_pipeline_with_defaults(req.pipeline)]
         return store.create_project(
