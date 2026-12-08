@@ -23,6 +23,7 @@ from coddur.config import (
     load_config,
 )
 from coddur.engine import PipelineEngine, recover_stale_tasks
+from coddur.followup import create_followup_if_needed, recover_pending_followups
 from coddur.image_gen import GENERATED_DIR, generate_image, get_image_status, install_image_models
 from coddur.orchestrator import CoddurOrchestrator, build_external_advisor_packet
 from coddur.pipeline import (
@@ -132,7 +133,7 @@ def create_app() -> FastAPI:
     engine = PipelineEngine(config=config, store=store)
     windows_node = WindowsNodeController()
     ws_clients: Dict[str, Set[WebSocket]] = {}
-    active_worker_ref: Dict[str, Optional[asyncio.Task[Any]]] = {"task": None}
+    active_worker_ref: Dict[str, Any] = {"task": None, "task_id": ""}
     launched_task_ids: Set[str] = set()
 
     async def _win_get(path: str, timeout: float = 3.5) -> Optional[Dict[str, Any]]:
@@ -208,6 +209,7 @@ def create_app() -> FastAPI:
             try:
                 while current:
                     current_id = str(current["id"])
+                    active_worker_ref["task_id"] = current_id
                     try:
                         mode = current.get("metadata", {}).get("mode", "pipeline")
                         if mode == "single_aider":
@@ -228,47 +230,9 @@ def create_app() -> FastAPI:
 
                     # Otomatik devam: görev bitmeden gelen ve işlenmeyen ek promptlar ile
                     # proje ayarındaki otomatik tekrar sayısı yeni bir göreve dönüşür.
-                    fresh_current = store.get_task(current_id) or {}
-                    current_meta = fresh_current.get("metadata") or {}
-                    repeat_left = int(current_meta.get("repeat_left") or 0)
-                    prompts = current_meta.get("user_prompts") or []
-                    consumed = int(current_meta.get("consumed_user_prompts") or 0)
-                    pending_prompts = [
-                        str(p.get("prompt") or "").strip()
-                        for p in prompts[consumed:]
-                        if isinstance(p, dict) and str(p.get("prompt") or "").strip()
-                    ]
-                    wants_repeat = fresh_current.get("status") == "completed" and repeat_left > 0
-                    if current_meta.get("mode") != "single_aider" and (wants_repeat or pending_prompts):
-                        extra = ""
-                        if pending_prompts:
-                            extra = (
-                                "\n\nKULLANICI EK TALİMATLARI (görev bitmeden geldi, mutlaka uygula):\n"
-                                + "\n".join(f"- {p}" for p in pending_prompts)
-                            )
-                        follow_meta = {
-                            k: v
-                            for k, v in current_meta.items()
-                            if k not in ("user_prompts", "consumed_user_prompts")
-                        }
-                        follow_meta["repeat_left"] = max(0, repeat_left - 1) if wants_repeat else repeat_left
-                        follow = store.create_task(
-                            goal=(fresh_current.get("goal") or "") + extra,
-                            profile=fresh_current.get("profile") or config.default_profile,
-                            workspace=fresh_current.get("workspace") or "",
-                            test_cmd=fresh_current.get("test_cmd") or "",
-                            project_id=fresh_current.get("project_id") or "",
-                            metadata=follow_meta,
-                        )
-                        reasons = []
-                        if pending_prompts:
-                            reasons.append(f"{len(pending_prompts)} işlenmemiş ek talimat")
-                        if wants_repeat:
-                            reasons.append(f"{repeat_left - 1} tekrar kaldı")
-                        store.append_log(
-                            current_id,
-                            f"[followup] Yeni görev kuyruğa eklendi: {follow['id']} ({', '.join(reasons)})",
-                        )
+                    create_followup_if_needed(
+                        store, store.get_task(current_id) or {}, config.default_profile
+                    )
 
                     # Bitince kuyrukta ("queued") bekleyen sıradaki görevi otomatik başlat
                     queued = [t for t in reversed(store.list_tasks(limit=30)) if t["status"] == "queued"]
@@ -280,6 +244,7 @@ def create_app() -> FastAPI:
                             launched_task_ids.add(str(current["id"]))
             finally:
                 active_worker_ref["task"] = None
+                active_worker_ref["task_id"] = ""
                 # Yarış penceresi: görev bitişiyle kuyruk kontrolü arasında yeni görev
                 # eklenmiş olabilir; aktif iş kalmadıysa hemen sürdür.
                 queued = [t for t in reversed(store.list_tasks(limit=30)) if t["status"] == "queued"]
@@ -294,6 +259,9 @@ def create_app() -> FastAPI:
         recovered = recover_stale_tasks(store)
         if recovered:
             print(f"[coddur] {recovered} yarıda kalmış görev 'interrupted' olarak işaretlendi.")
+        recovered_prompts = recover_pending_followups(store, config.default_profile)
+        if recovered_prompts:
+            print(f"[coddur] {recovered_prompts} görev için işlenmemiş ek talimat kurtarıldı (devam görevi oluşturuldu).")
         queued = [t for t in reversed(store.list_tasks(limit=100)) if t["status"] == "queued"]
         if queued:
             print(f"[coddur] Kuyrukta bekleyen görev yeniden başlatılıyor: {queued[0]['id']}")
@@ -827,7 +795,11 @@ def create_app() -> FastAPI:
         await broadcast(task_id, f"[user] Ek talimat: {clean}")
 
         status = task.get("status", "")
-        if status in ("running", "queued") or not req.resume_if_finished:
+        is_active = active_worker_ref.get("task_id") == task_id and _is_worker_busy()
+        # Kuyrukta bekleyen görev talimatı sonra işleyeceği için enjeksiyon güvenli.
+        # "running" görünen ama gerçekte aktif olmayan (bitmek üzere olan) görev için
+        # talimat kaybolmasın diye devam görevi açılır.
+        if is_active or status == "queued" or not req.resume_if_finished:
             return {
                 "ok": True,
                 "mode": "injected_live",
@@ -837,21 +809,18 @@ def create_app() -> FastAPI:
             }
 
         # Görev bitmiş/durmuşsa aynı workspace + pipeline üzerinde devam görevi başlat
-        meta = task.get("metadata") or {}
-        followup_goal = f"{task.get('goal', '').strip()}\n\nEk Kullanıcı Talimatı:\n- {clean}"
-        followup = store.create_task(
-            goal=followup_goal,
-            profile=task.get("profile") or config.default_profile,
-            workspace=task.get("workspace") or str(DEFAULT_WORKSPACES_DIR / "default"),
-            test_cmd=task.get("test_cmd") or "auto",
-            project_id=task.get("project_id") or "",
-            metadata={
-                "mode": meta.get("mode", "pipeline"),
-                "repo_url": meta.get("repo_url", ""),
-                "pipeline": meta.get("pipeline") or [s.model_dump() for s in load_default_pipeline()],
-                "parent_task_id": task_id,
-            },
+        result = create_followup_if_needed(
+            store, store.get_task(task_id) or task, config.default_profile
         )
+        if not result:
+            return {
+                "ok": True,
+                "mode": "injected_live",
+                "task_id": task_id,
+                "entry": entry,
+                "message": "Ek talimat kaydedildi.",
+            }
+        followup = result["task"]
         if not _is_worker_busy():
             _launch_local_task(followup)
         return {

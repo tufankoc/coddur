@@ -947,3 +947,62 @@ def test_delegate_depth_cap(tmp_path: Path) -> None:
                 parent["id"], workspace, stage, {"title": "Alt", "custom_prompt": "x y z"}, None
             )
         )
+
+
+def test_followup_recovers_unconsumed_prompts_once(tmp_path: Path) -> None:
+    from coddur.followup import create_followup_if_needed, recover_pending_followups
+
+    store = TaskStore(tmp_path / "t.db")
+    task = store.create_task(
+        goal="site yap",
+        profile="p",
+        workspace=str(tmp_path / "ws"),
+        metadata={
+            "mode": "pipeline",
+            "user_prompts": [{"prompt": "3d ekle"}, {"prompt": "mobil olsun"}],
+            "consumed_user_prompts": 1,
+            "repeat_left": 0,
+        },
+    )
+    store.update_status(task["id"], "completed")
+
+    result = create_followup_if_needed(store, store.get_task(task["id"]) or task, "p")
+    assert result is not None
+    assert result["pending_prompts"] == ["mobil olsun"]
+    follow = result["task"]
+    assert "mobil olsun" in follow["goal"]
+    assert "3d ekle" not in follow["goal"]
+
+    # Aynı talimat ikinci kez devam görevi doğurmaz
+    assert create_followup_if_needed(store, store.get_task(task["id"]) or task, "p") is None
+    assert recover_pending_followups(store, "p") == 0
+
+
+def test_followup_repeat_is_created_once(tmp_path: Path) -> None:
+    from coddur.followup import create_followup_if_needed
+
+    store = TaskStore(tmp_path / "t.db")
+    task = store.create_task(
+        goal="iyileştir",
+        profile="p",
+        workspace=str(tmp_path / "ws"),
+        metadata={"mode": "pipeline", "repeat_left": 2},
+    )
+    store.update_status(task["id"], "completed")
+
+    first = create_followup_if_needed(store, store.get_task(task["id"]) or task, "p")
+    assert first is not None and first["wants_repeat"] is True
+    assert first["task"]["metadata"]["repeat_left"] == 1
+    # Orijinal görevdeki tekrar hakkı tüketildi → tekrar tekrar görev açılmaz
+    assert store.get_task(task["id"])["metadata"]["repeat_left"] == 0
+    assert create_followup_if_needed(store, store.get_task(task["id"]) or task, "p") is None
+
+
+def test_mailbox_and_delegate_regressions_are_wired() -> None:
+    """delegate rolü varsayılan zincirde olmalı (group_todos_by_model onu coder'a katmasın)."""
+    from coddur.pipeline import load_default_pipeline
+
+    roles = [stage.role for stage in load_default_pipeline()]
+    assert "delegate" in roles
+    assert "verifier" in roles
+    assert "mcp" in roles
