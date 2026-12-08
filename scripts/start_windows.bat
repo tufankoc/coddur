@@ -1,6 +1,7 @@
 @echo off
 setlocal EnableExtensions
 chcp 65001 >nul
+rem Zamanlanmis gorev / uzak baslatma icin: guncelle, eski sureci kapat, sunucuyu log'a yaz.
 cd /d "%~dp0\.."
 
 set "PYTHONUTF8=1"
@@ -12,29 +13,19 @@ if errorlevel 1 (
         set "RUN_CMD=.venv\Scripts\python.exe -m coddur"
     ) else (
         echo [HATA] `uv` bulunamadi. Once: winget install astral-sh.uv
-        pause
         exit /b 1
     )
 ) else (
     set "RUN_CMD=uv run coddur"
 )
 
-echo [coddur] GitHub guncel surum kontrol ediliyor...
-where git >nul 2>&1
-if not errorlevel 1 (
-    git fetch origin main >nul 2>&1
-    if not errorlevel 1 (
-        git status --porcelain -uno | findstr . >nul 2>&1
-        if not errorlevel 1 git stash push -m "coddur-auto-stash" >nul 2>&1
-        git reset --hard origin/main >nul 2>&1
-        echo [coddur] Guncel surum hazir:
-        git log -1 --oneline
-        where uv >nul 2>&1
-        if not errorlevel 1 uv sync --extra dev >nul 2>&1
-    ) else (
-        echo [coddur] Internet yok veya GitHub erisilemedi - yerel surumle devam ediliyor.
-    )
+echo [coddur] Port 8420 bosaltiliyor...
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr :8420 ^| findstr LISTENING') do (
+    taskkill /F /PID %%a >nul 2>&1
 )
+
+echo [coddur] GitHub guncel surum kontrol ediliyor...
+call "%~dp0update_windows.bat"
 
 set "CODDUR_HOST=0.0.0.0"
 set "CODDUR_PORT=8420"

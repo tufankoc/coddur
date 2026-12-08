@@ -39,35 +39,18 @@ if not errorlevel 1 (
     )
 )
 
-echo [1/4] Port 8420 kullanan eski Coddur sureci kapatiliyor...
+echo [1/3] Port 8420 kullanan eski Coddur sureci kapatiliyor...
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr :8420 ^| findstr LISTENING') do (
     taskkill /F /PID %%a >nul 2>&1
 )
 
-echo [2/4] GitHub guncel surum kontrol ediliyor...
-where git >nul 2>&1
-if not errorlevel 1 (
-    git fetch origin main >nul 2>&1
-    if not errorlevel 1 (
-        git status --porcelain -uno | findstr . >nul 2>&1
-        if not errorlevel 1 git stash push -m "coddur-auto-stash" >nul 2>&1
-        git reset --hard origin/main >nul 2>&1
-        for /f "delims=" %%i in ('git log -1 --oneline') do echo       Guncel surum: %%i
-        where uv >nul 2>&1
-        if not errorlevel 1 uv sync --extra dev >nul 2>&1
-    ) else (
-        echo       Internet yok veya GitHub erisilemedi - yerel surumle devam ediliyor.
-    )
-) else (
-    echo       git bulunamadi - surum guncellemesi atlandi.
-)
+echo [2/3] GitHub guncel surum kontrol ediliyor...
+call "%~dp0update_windows.bat"
 
-echo [3/4] LM Studio sunucusu kontrol ediliyor...
+echo [3/3] LM Studio ve Coddur sunucusu aciliyor: http://127.0.0.1:8420
 if exist "%USERPROFILE%\.lmstudio\bin\lms.exe" (
     call "%USERPROFILE%\.lmstudio\bin\lms.exe" server start >nul 2>&1
 )
-
-echo [4/4] Coddur sunucusu aciliyor: http://127.0.0.1:8420
 set "CODDUR_HOST=0.0.0.0"
 set "CODDUR_PORT=8420"
 set "LMSTUDIO_URL=http://127.0.0.1:1234/v1"
