@@ -631,3 +631,12 @@ def test_app_run_hint_for_mobile(tmp_path: Path) -> None:
 
     (tmp_path / "pubspec.yaml").write_text("name: x\n", encoding="utf-8")
     assert "flutter run" in run_hint(tmp_path)
+
+
+def test_detect_prepare_command_runs_once(tmp_path: Path) -> None:
+    from coddur.engine import detect_prepare_command
+
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+    assert detect_prepare_command(tmp_path).startswith("npm install")
+    (tmp_path / "node_modules").mkdir()
+    assert detect_prepare_command(tmp_path) == ""

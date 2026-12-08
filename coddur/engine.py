@@ -209,6 +209,19 @@ def detect_test_command(workspace: Path) -> str:
     return ""
 
 
+def detect_prepare_command(workspace: Path) -> str:
+    """İlk turdan önce kurulması gereken bağımlılıkları belirler (bir kez çalışır)."""
+    if (workspace / "package.json").exists() and not (workspace / "node_modules").exists():
+        return "npm install --no-audit --no-fund"
+    if (workspace / "pubspec.yaml").exists() and not (workspace / ".dart_tool").exists():
+        return "flutter pub get"
+    if (workspace / "pyproject.toml").exists() and not (workspace / ".venv").exists():
+        return "uv sync"
+    if (workspace / "Gemfile").exists() and not (workspace / "Gemfile.lock").exists():
+        return "bundle install"
+    return ""
+
+
 def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -1338,6 +1351,17 @@ class PipelineEngine:
             if base_sha:
                 await self._log(task_id, f"[worktree] Taban commit: {base_sha[:10]}", on_log)
             docs_block = await self._gather_live_docs(task_id, workspace, working_goal, on_log)
+
+            # Bağımlılıklar bir kez deterministik olarak kurulsun (npm install, uv sync, flutter pub get...).
+            prep_cmd = detect_prepare_command(run_dir)
+            if prep_cmd:
+                await self._log(task_id, f"[prepare] Bağımlılıklar kuruluyor: {prep_cmd}", on_log)
+                prep_ok, prep_out = await self._run_shell_test(task_id, run_dir, prep_cmd)
+                await self._log(
+                    task_id,
+                    f"[prepare] {'Tamamlandı' if prep_ok else 'Başarısız'}:\n{prep_out[-800:]}",
+                    on_log,
+                )
             await self._log(task_id, "[project-map] `.coddur/PROJECT_MAP.md` güncellendi (kütüphane, yapı & asset haritası).", on_log)
             snapshot = f"{project_map_md}\n\n{_collect_repo_snapshot(run_dir)}"
             if sage_block:
