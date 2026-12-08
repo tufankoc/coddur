@@ -109,6 +109,35 @@ class TaskStore:
                 )
                 """
             )
+            # Ajanlar arası mailbox (delegate sonuçları, ajan mesajları).
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS agent_mail (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    recipient TEXT NOT NULL,
+                    subject TEXT DEFAULT '',
+                    body TEXT NOT NULL,
+                    status TEXT DEFAULT 'unread',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            # Roster öğrenmesi: rollerin önceki görevlerden çıkardığı dersler.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS roster_learnings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_key TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    lesson TEXT NOT NULL,
+                    score INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
             # Eski şemadan gelen veritabanları için güvenli kolon ekleme
             pcols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
             if "description" not in pcols:
@@ -489,6 +518,92 @@ class TaskStore:
                 "SELECT hash FROM journal WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)
             ).fetchone()
         return row["hash"] if row else ""
+
+    # --- Ajanlar arası mailbox ---
+    def send_mail(
+        self,
+        task_id: str,
+        sender: str,
+        recipient: str,
+        subject: str,
+        body: str,
+    ) -> Dict[str, Any]:
+        now = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO agent_mail (task_id, sender, recipient, subject, body, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'unread', ?)",
+                (task_id, sender, recipient, subject[:200], body[:8000], now),
+            )
+            mail_id = int(cur.lastrowid or 0)
+        return {
+            "id": mail_id,
+            "task_id": task_id,
+            "sender": sender,
+            "recipient": recipient,
+            "subject": subject[:200],
+            "body": body[:8000],
+            "status": "unread",
+            "created_at": now,
+        }
+
+    def list_mail(
+        self,
+        task_id: str,
+        recipient: Optional[str] = None,
+        unread_only: bool = False,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        query = "SELECT * FROM agent_mail WHERE task_id = ?"
+        params: List[Any] = [task_id]
+        if recipient:
+            query += " AND recipient = ?"
+            params.append(recipient)
+        if unread_only:
+            query += " AND status = 'unread'"
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def mark_mail_read(self, mail_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE agent_mail SET status = 'read' WHERE id = ?", (mail_id,))
+
+    # --- Roster öğrenmesi (roller deneyimden öğrenir) ---
+    def learn_role(self, project_key: str, role: str, lesson: str) -> None:
+        clean = " ".join((lesson or "").split())[:500]
+        if not clean or not project_key:
+            return
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM roster_learnings WHERE project_key = ? AND role = ? AND lesson = ?",
+                (project_key, role, clean),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE roster_learnings SET score = score + 1, updated_at = ? WHERE id = ?",
+                    (now, row["id"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO roster_learnings (project_key, role, lesson, score, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 1, ?, ?)",
+                    (project_key, role, clean, now, now),
+                )
+
+    def recall_role(self, project_key: str, role: str, limit: int = 4) -> List[Dict[str, Any]]:
+        if not project_key:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT lesson, score FROM roster_learnings WHERE project_key = ? AND role = ? "
+                "ORDER BY score DESC, updated_at DESC LIMIT ?",
+                (project_key, role, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     @staticmethod
     def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:

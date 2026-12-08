@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from coddur.app_runner import run_hint, start_app
 from coddur.config import CoddurConfig, DEFAULT_DATA_DIR, ModelProfile
+from coddur.directives import append_memory, ensure_directives, load_directives
 from coddur.direct_coder import NoFileBlocks, collect_workspace_files, direct_edit
 from coddur.guards import RepetitionGuard, review_workspace_diff
 from coddur.image_gen import generate_image, get_image_status
@@ -1004,6 +1005,123 @@ class PipelineEngine:
         )
         return result
 
+    def _roster_block(self, project_key: str, role: str, limit: int = 4) -> str:
+        """Rolün önceki görevlerden öğrendiklerini prompta ekler (self-improving roster)."""
+        try:
+            items = self.store.recall_role(project_key, role, limit=limit)
+        except Exception:
+            return ""
+        if not items:
+            return ""
+        lines = [f"- ({int(i.get('score') or 1)}x) {i.get('lesson', '')}" for i in items]
+        return (
+            f"\n\nROSTER LEARNINGS for `{role}` (from previous tasks in this project; apply only if relevant):\n"
+            + "\n".join(lines)
+        )
+
+    def _format_mailbox(self, task_id: str) -> str:
+        """Baş Komutan için okunmamış ajan mesajlarını biçimlendirir ve okundu işaretler."""
+        try:
+            items = self.store.list_mail(task_id, recipient="lead", unread_only=True, limit=5)
+        except Exception:
+            return ""
+        if not items:
+            return ""
+        for item in items:
+            self.store.mark_mail_read(int(item["id"]))
+        lines = [
+            f"- FROM {m['sender']} [{m['subject']}]: {str(m['body'])[:700]}" for m in items
+        ]
+        return "\n\nAGENT MAILBOX (unread messages):\n" + "\n".join(lines)
+
+    async def _run_delegate_step(
+        self,
+        task_id: str,
+        workspace: Path,
+        stage: AgentStage,
+        step: Dict[str, object],
+        on_log: Optional[LogCallback],
+    ) -> str:
+        """[delegate] TODO'sunu kendi worktree'si ve bütçesi olan bir alt ajana devreder."""
+        parent = self.store.get_task(task_id) or {}
+        meta = parent.get("metadata") or {}
+        depth = int(meta.get("delegation_depth") or 0)
+        max_depth = int(os.environ.get("CODDUR_MAX_DELEGATION_DEPTH", "2"))
+        if depth >= max_depth:
+            raise RuntimeError(f"Alt ajan derinliği sınırı aşıldı ({max_depth}).")
+
+        sub_goal = str(step.get("custom_prompt") or step.get("title") or "").strip()
+        if not sub_goal:
+            raise RuntimeError("Delegate TODO'su boş hedef içeriyor.")
+
+        # Alt ajan ana dala değil bu görevin worktree'sine yazsın; sonuç ebeveyne birleşir.
+        if (workspace / ".git").exists():
+            _git(
+                workspace, "add", "-A", "--", ".",
+                ":(exclude)node_modules", ":(exclude)__pycache__", ":(exclude).venv",
+                timeout=60,
+            )
+            _git(workspace, "commit", "-m", f"coddur: delegate öncesi ara commit ({task_id})", timeout=60)
+
+        child = self.store.create_task(
+            goal=sub_goal,
+            profile=parent.get("profile") or self.config.default_profile,
+            workspace=str(workspace),
+            test_cmd=parent.get("test_cmd") or "auto",
+            project_id=parent.get("project_id") or "",
+            metadata={
+                "mode": meta.get("mode", "pipeline"),
+                "repo_url": meta.get("repo_url", ""),
+                "pipeline": meta.get("pipeline") or [],
+                "parent_task_id": task_id,
+                "delegation_depth": depth + 1,
+                "auto_start_app": False,
+                "test_notes": meta.get("test_notes", ""),
+            },
+        )
+        await self._log(
+            task_id,
+            f"[delegate] Alt ajan başlatıldı: {child['id']} (derinlik {depth + 1}) → {sub_goal[:120]}",
+            on_log,
+        )
+
+        async def child_log(line: str, _child_id: str = child["id"]) -> None:
+            if on_log:
+                await on_log(f"[alt {_child_id}] {line}")
+
+        status = await self.run_pipeline_task(child["id"], on_log=child_log)
+
+        child_final = self.store.get_task(child["id"]) or {}
+        steps = child_final.get("steps") or []
+        done_count = sum(1 for s in steps if s.get("done") or s.get("status") == "done")
+        summary = f"Alt ajan {child['id']}: {status} • {done_count}/{len(steps)} TODO tamam."
+        detail_lines = [
+            f"- #{s.get('index')} [{s.get('status')}] {str(s.get('title'))[:80]} → {s.get('proof') or '(kanıt yok)'}"
+            for s in steps[-12:]
+        ]
+        body = summary + ("\n" + "\n".join(detail_lines) if detail_lines else "")
+        self.store.send_mail(
+            task_id=task_id,
+            sender=f"delegate:{child['id']}",
+            recipient="lead",
+            subject=f"Alt görev sonucu: {sub_goal[:80]}",
+            body=body,
+        )
+        task_obj = self.store.get_task(task_id) or {}
+        self.store.record_agent_message(
+            task_id=task_id,
+            project_id=task_obj.get("project_id", ""),
+            role="mail",
+            label=f"Alt Ajan Mesajı ({stage.label})",
+            model=child["id"],
+            prompt=sub_goal,
+            response=body,
+            status="ok" if status == "completed" else "error",
+        )
+        if status != "completed":
+            raise RuntimeError(f"Alt ajan tamamlanamadı: {summary}")
+        return summary
+
     async def _project_acceptance(
         self,
         lead_stage: Optional[AgentStage],
@@ -1438,6 +1556,12 @@ class PipelineEngine:
             # --- ARAŞTIRMA & RAPOR MODU (Kodlama / Aider olmadan saf çoklu ajan orkestrasyonu) ---
             if task_mode == "research":
                 workspace.mkdir(parents=True, exist_ok=True)
+                ensure_directives(
+                    workspace,
+                    (project["name"] if project else workspace.name),
+                    project_brief,
+                )
+                directives_block = load_directives(workspace)
                 docs_block = await self._gather_live_docs(task_id, workspace, working_goal, on_log)
                 project_key = task.get("project_id") or workspace.name
                 uncensored_stage = by_role.get("uncensored")
@@ -1450,7 +1574,7 @@ class PipelineEngine:
                     await self._log(task_id, f"[research] Researcher running ({by_role['researcher'].model})...", on_log)
                     research_out = await self._call_chat_stage(
                         by_role["researcher"],
-                        f"Research Goal:\n{working_goal}{docs_block}\n\n{sage_block}"
+                        f"Research Goal:\n{working_goal}{docs_block}\n\n{sage_block}{directives_block}"
                         + await self._skills_for(task_id, working_goal, "researcher", on_log),
                         call_counts,
                         task_id=task_id,
@@ -1530,6 +1654,16 @@ class PipelineEngine:
 
             prep_msg = self._prepare_workspace(workspace, repo_url, branch)
             await self._log(task_id, f"[setup] {prep_msg}", on_log)
+            ensure_directives(
+                workspace,
+                (project["name"] if project else workspace.name),
+                project_brief,
+            )
+            await self._log(
+                task_id,
+                f"[directives] Kalıcı proje direktifleri: {workspace / '.coddur' / 'INSTRUCTIONS.md'}",
+                on_log,
+            )
 
             # Agora kalıbı: ana dalı kirletmeden görev için izole git worktree aç
             use_worktree = bool(task.get("metadata", {}).get("use_worktree", True))
@@ -1686,6 +1820,9 @@ class PipelineEngine:
                         on_log,
                     )
                 has_new_user_prompt = current_user_prompt_count > seen_user_prompt_count
+                # Kullanıcı görev sürerken INSTRUCTIONS.md'yi düzenlerse bir sonraki turda devreye girer.
+                directives_block = load_directives(workspace)
+                mailbox_block = self._format_mailbox(task_id)
                 if has_new_user_prompt:
                     await self._log(
                         task_id,
@@ -1709,11 +1846,13 @@ class PipelineEngine:
                     )
                     lead_prompt = (
                         f"Cycle: {cycle}/{max_cycles}\n"
-                        f"Main Goal:\n{working_goal}{requirements_block}{live_user_block}\n\n"
+                        f"Main Goal:\n{working_goal}{requirements_block}{live_user_block}{mailbox_block}\n\n"
                         f"WORKSPACE TREE (single source of truth; read files only when needed):\n"
                         f"{workspace_tree(run_dir)}\n"
                         f"{docs_block[:6000]}"
-                        f"{image_capability_note}\n\n"
+                        f"{image_capability_note}"
+                        f"{directives_block}"
+                        f"{self._roster_block(project_key, 'lead')}\n\n"
                         f"Completed TODOs so far:\n{done_summary}\n\n"
                         f"Current State / Latest Report:\n{last_report[:3200]}\n\n"
                         "Assign concrete TODO items for this cycle with tailored prompts using: "
@@ -1721,6 +1860,8 @@ class PipelineEngine:
                         "For visual assets use `N. [illustrator] Short title | PROMPT: detailed English image prompt` "
                         "(separate multiple prompts with `||`; add [uncensored] for adult-only requests, never minors). "
                         "To call a configured MCP tool use `N. [mcp] Short title | MCP: server/tool {\"arg\": \"value\"}`. "
+                        "For a self-contained sub-project that deserves its own worktree and budget use "
+                        "`N. [delegate] Short title | PROMPT: complete sub-task`. "
                         "Order [illustrator] asset TODOs before [coder] TODOs that consume them. "
                         "Cover every unmet requirement and user additional prompt above; do not repeat completed work. "
                         "If everything is complete and tests pass, reply ONLY: ALL_DONE."
@@ -1816,6 +1957,8 @@ class PipelineEngine:
                             + assets_block
                             + (docs_block[:2500] if docs_block else "")
                             + skills_block
+                            + directives_block
+                            + self._roster_block(project_key, role_name)
                         )
                         if role_name == "coder":
                             coder_steps_run += 1
@@ -1839,6 +1982,11 @@ class PipelineEngine:
                             elif role_name in ("mcp", "tool"):
                                 mcp_result = await self._run_mcp_step(task_id, step, on_log)
                                 step["proof"] = f"MCP yanıtı {len(mcp_result)} karakter"
+                            elif role_name == "delegate":
+                                delegate_summary = await self._run_delegate_step(
+                                    task_id, run_dir, stage_obj, step, on_log
+                                )
+                                step["proof"] = delegate_summary
                             else:
                                 chat_reply = await self._call_chat_stage(
                                     stage_obj,
@@ -1856,6 +2004,9 @@ class PipelineEngine:
                         except Exception as exc:
                             if isinstance(exc, TaskBudgetExceeded):
                                 raise
+                            self.store.learn_role(
+                                project_key, role_name, f"Hata: {str(exc)[:300]}"
+                            )
                             step["status"] = "failed"
                             step["done"] = False
                             last_report = f"TODO #{step['index']} ({role_name}) başarısız: {exc}"
@@ -1915,7 +2066,7 @@ class PipelineEngine:
                         self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:acceptance")
                         accepted, review = await self._project_acceptance(
                             by_role.get("lead"),
-                            project_brief + test_notes_block + _format_live_user_prompts()[0],
+                            project_brief + test_notes_block + _format_live_user_prompts()[0] + directives_block,
                             run_dir,
                             test_out,
                             all_completed_titles,
@@ -1952,6 +2103,12 @@ class PipelineEngine:
                             no_change_cycles = 0
                     if accepted:
                         consecutive_failures = 0
+                        if cycle > 1:
+                            self.store.learn_role(
+                                project_key,
+                                "lead",
+                                f"Kabul edildi (tur {cycle}): {len(all_completed_titles)} TODO tamamlandı.",
+                            )
                         self.memory.remember(
                             project_key,
                             "completed-goal",
@@ -1964,6 +2121,9 @@ class PipelineEngine:
 
                     # Testler geçti ama proje gereklilikleri eksik: bir sonraki turda düzelt.
                     consecutive_failures += 1
+                    self.store.learn_role(
+                        project_key, "lead", f"Kabul edilmedi: {review[:300]}"
+                    )
                     last_report = (
                         "ACCEPTANCE REVIEW — the following requirements are still missing or incorrect:\n"
                         f"{review[:4000]}\n\nLatest test output:\n{test_out[:1200]}"
@@ -2035,6 +2195,14 @@ class PipelineEngine:
             # Her görev sonunda görünür bir çıktı bırak: rapor dosyası + Savaş Odası mesajı.
             final_status = str((self.store.get_task(task_id) or {}).get("status") or "")
             self.store.append_journal(task_id, "task.finished", final_status)
+            try:
+                append_memory(
+                    workspace,
+                    f"görev {task_id} [{final_status}] hedef: {str(task.get('goal', ''))[:120]} | "
+                    f"TODO: {len(all_completed_titles)} | test: {last_test_output[:160]}",
+                )
+            except Exception:
+                pass
             try:
                 report_path = self._write_task_report(
                     task,

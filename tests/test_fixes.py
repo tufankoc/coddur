@@ -844,3 +844,106 @@ def test_journal_hash_chain_and_tamper_detection(tmp_path: Path) -> None:
             (task["id"],),
         )
     assert store.verify_journal(task["id"]) is False
+
+
+def test_directives_files_created_and_loaded(tmp_path: Path) -> None:
+    from coddur.directives import append_memory, ensure_directives, load_directives
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    paths = ensure_directives(workspace, "demo", "- login olsun")
+    assert paths["instructions"].exists()
+    assert paths["memory"].exists()
+    block = load_directives(workspace)
+    assert "PROJECT DIRECTIVES" in block
+    assert "login olsun" in block
+
+    # Kullanıcı dosyayı düzenlerse bir sonraki okuma yeni içeriği görür
+    paths["instructions"].write_text("# Kural\nHer zaman pytest çalıştır.\n", encoding="utf-8")
+    assert "Her zaman pytest" in load_directives(workspace)
+
+    append_memory(workspace, "görev 1 tamamlandı")
+    assert "görev 1 tamamlandı" in load_directives(workspace)
+
+
+def test_roster_learns_and_dedupes(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path / "t.db")
+    store.learn_role("proj", "coder", "Hata: vite bulunamadı")
+    store.learn_role("proj", "coder", "Hata: vite bulunamadı")
+    store.learn_role("proj", "coder", "Hata: başka hata")
+
+    items = store.recall_role("proj", "coder")
+    assert len(items) == 2
+    assert items[0]["score"] == 2  # tekrar eden ders güçlenir
+
+
+def test_mailbox_send_list_and_read(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path / "t.db")
+    task = store.create_task(goal="a", profile="p", workspace=str(tmp_path / "ws"))
+    mail = store.send_mail(task["id"], "delegate:x", "lead", "Sonuç", "2/2 TODO tamam")
+
+    unread = store.list_mail(task["id"], recipient="lead", unread_only=True)
+    assert unread and unread[0]["id"] == mail["id"]
+    store.mark_mail_read(mail["id"])
+    assert store.list_mail(task["id"], unread_only=True) == []
+    assert len(store.list_mail(task["id"])) == 1
+
+
+def test_delegate_creates_child_and_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = TaskStore(tmp_path / "t.db")
+    workspace = tmp_path / "ws"
+    _init_repo(workspace)
+    parent = store.create_task(
+        goal="büyük iş", profile="p", workspace=str(workspace), metadata={"delegation_depth": 0}
+    )
+    engine = PipelineEngine(load_config(), store, memory=SageMemory(tmp_path / "sage.db"))
+    calls: list[str] = []
+
+    async def fake_run(child_id, on_log=None):
+        calls.append(child_id)
+        store.set_steps(
+            child_id,
+            [{"index": 1, "title": "alt iş", "status": "done", "done": True, "proof": "a.py"}],
+        )
+        store.update_status(child_id, "completed")
+        return "completed"
+
+    monkeypatch.setattr(engine, "run_pipeline_task", fake_run)
+    stage = AgentStage(role="delegate", label="D", provider="lmstudio", model="m")
+    summary = asyncio.run(
+        engine._run_delegate_step(
+            parent["id"],
+            workspace,
+            stage,
+            {"title": "Alt görev", "custom_prompt": "küçük bir CLI yaz"},
+            None,
+        )
+    )
+
+    assert calls
+    assert "Alt ajan" in summary
+    child = store.get_task(calls[0])
+    assert child is not None
+    assert child["metadata"]["delegation_depth"] == 1
+    assert child["metadata"]["auto_start_app"] is False
+    mail = store.list_mail(parent["id"], recipient="lead")
+    assert mail and "Alt ajan" in mail[-1]["body"]
+
+
+def test_delegate_depth_cap(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path / "t.db")
+    workspace = tmp_path / "ws"
+    _init_repo(workspace)
+    parent = store.create_task(
+        goal="iş", profile="p", workspace=str(workspace), metadata={"delegation_depth": 2}
+    )
+    engine = PipelineEngine(load_config(), store, memory=SageMemory(tmp_path / "sage.db"))
+    stage = AgentStage(role="delegate", label="D", provider="lmstudio", model="m")
+    with pytest.raises(RuntimeError, match="derinli"):
+        asyncio.run(
+            engine._run_delegate_step(
+                parent["id"], workspace, stage, {"title": "Alt", "custom_prompt": "x y z"}, None
+            )
+        )

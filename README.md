@@ -32,6 +32,10 @@ RTX 5060 (8 GB VRAM) + LM Studio + NVIDIA NIM ücretsiz bulut + Aider tabanlı h
 - **Kanıt (proof):** Her TODO'nun kanıtı (yazılan dosyalar, üretilen görseller, MCP yanıtı, test sonucu) adım kaydına ve nihai rapora işlenir.
 - **Bütçe koruması:** Görev başına çağrı ve süre sınırı: `CODDUR_MAX_MODEL_CALLS` (varsayılan 200) ve `CODDUR_MAX_TASK_MINUTES` (varsayılan 300).
 - **Denetim günlüğü (journal):** Her görev olayı SQLite'ta hash zinciriyle tutulur; rapor zincirin bozulup bozulmadığını gösterir.
+- **Alt ajan (delegate):** `[delegate] ... | PROMPT: ...` TODO'ları kendi git worktree'si ve kendi bütçesiyle ayrı bir zincir olarak koşar; sonucu mailbox'a ve Savaş Odası'na raporlar. Derinlik sınırı: `CODDUR_MAX_DELEGATION_DEPTH` (varsayılan 2).
+- **Ajanlar arası mailbox:** delegate sonuçları `agent_mail` tablosunda tutulur; Baş Komutan her turda okunmamış mesajları bağlamına alır (`GET /api/tasks/{id}/mail`).
+- **Kalıcı direktifler:** `.coddur/INSTRUCTIONS.md` her turda ajanlara iletilir (görev sürerken düzenlenirse bir sonraki turda devreye girer); `.coddur/MEMORY.md` görev notlarını biriktirir.
+- **Self-improving roster:** rollerin önceki görevlerden çıkardığı dersler proje bazında saklanır ve aynı rolde sonraki görevde prompta yüklenir.
 
 ## Görsel Üretici (Text-to-Image)
 

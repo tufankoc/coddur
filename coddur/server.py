@@ -159,7 +159,7 @@ def create_app() -> FastAPI:
             return None
         return None
 
-    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.8.0")
+    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.9.0")
     app.state.config = config
     app.state.store = store
     app.state.orchestrator = orchestrator
@@ -873,6 +873,17 @@ def create_app() -> FastAPI:
         if remote_msgs:
             return remote_msgs
         return {"messages": []}
+
+    @app.get("/api/tasks/{task_id}/mail")
+    async def task_mail(task_id: str) -> dict:
+        """Ajanlar arası mailbox: delegate sonuçları ve ajan mesajları."""
+        task = store.get_task(task_id)
+        if not task:
+            remote_res = await _win_get(f"/api/tasks/{task_id}/mail")
+            if remote_res:
+                return remote_res
+            raise HTTPException(status_code=404, detail="Görev bulunamadı")
+        return {"mail": store.list_mail(task_id)}
 
     # --- Görevin uygulamasını başlat/durdur (web sitesi, API, statik vb.) ---
     @app.get("/api/tasks/{task_id}/app/status")

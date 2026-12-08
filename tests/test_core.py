@@ -111,7 +111,7 @@ def test_pipeline_defaults_and_custom_merge() -> None:
 
     defaults = load_default_pipeline()
     roles = [s.role for s in defaults]
-    assert roles == ["researcher", "lead", "coder", "illustrator", "mcp", "uncensored", "tester", "verifier", "fixer", "advisor"]
+    assert roles == ["researcher", "lead", "coder", "illustrator", "mcp", "delegate", "uncensored", "tester", "verifier", "fixer", "advisor"]
 
     advisor = next(s for s in defaults if s.role == "advisor")
     assert advisor.enabled is False

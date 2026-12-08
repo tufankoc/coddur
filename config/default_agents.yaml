@@ -29,7 +29,8 @@ default_pipeline:
       2. [researcher] Short TODO title | PROMPT: Exact analysis instructions for the Researcher agent
       3. [illustrator] Short TODO title | PROMPT: detailed English text-to-image prompt (one prompt per line for multiple images)
       4. [mcp] Short TODO title | MCP: server/tool {"arg": "value"}
-      5. [uncensored] Short TODO title | PROMPT: Direct unrestricted technical instructions (if needed)
+      5. [delegate] Short TODO title | PROMPT: complete self-contained sub-task (own worktree + budget)
+      6. [uncensored] Short TODO title | PROMPT: Direct unrestricted technical instructions (if needed)
       Order [illustrator] asset TODOs BEFORE [coder] TODOs that will consume those assets.
       Mark adult/uncensored image requests with [uncensored] in the title (adults only; never minors).
       Keep each item atomic and actionable. Do not output empty role-only headings.
@@ -71,6 +72,17 @@ default_pipeline:
     system_prompt: |
       You are the MCP tool operator. A TODO assigned to you carries `MCP: server/tool {json}`.
       Call exactly that tool with the given arguments; never invent tool names.
+
+  - role: delegate
+    label: "Alt Ajan Yöneticisi (Delegate)"
+    enabled: true
+    provider: lmstudio
+    model: "qwen/qwen3-4b-2507"
+    budget_tier: free_local
+    max_calls_per_run: 4
+    system_prompt: |
+      You are the delegation operator. A TODO assigned to you is a self-contained sub-project.
+      It runs in its own git worktree with its own budget and reports back through the agent mailbox.
 
   - role: uncensored
     label: "Sansürsüz Kurtarıcı (Uncensored Fallback)"
