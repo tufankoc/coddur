@@ -1,6 +1,8 @@
 # Coddur Model Profilleri (RTX 5060 8 GB VRAM + LM Studio + NVIDIA NIM ücretsiz bulut)
 
-default_profile: hybrid_27b_14b
+# 8 GB VRAM (RTX 5060) için güvenli varsayılan: Gemma-4-12B mimar + Coder-14B.
+# 27B profilleri tek başına 8 GB'a sığmadığı için varsayılan değildir.
+default_profile: gemma_12b_coder
 
 lmstudio:
   base_url: "http://127.0.0.1:1234/v1"

@@ -13,9 +13,9 @@ from coddur.store import TaskStore
 
 def test_load_profiles_and_default() -> None:
     cfg = load_config()
-    assert cfg.default_profile == "hybrid_27b_14b"
+    assert cfg.default_profile == "gemma_12b_coder"
     prof = cfg.get_profile()
-    assert prof.architect_model == "qwen3.8-27b-heretic-abliterated-uncensored"
+    assert prof.architect_model == "google/gemma-4-12b-qat"
     assert prof.editor_model == "qwen2.5-coder-14b-instruct"
     assert cfg.lmstudio.auto_vram_swap is False
 
@@ -130,6 +130,34 @@ def test_pipeline_defaults_and_custom_merge() -> None:
     assert coder.model == "qwen2.5-coder-7b-instruct-abliterated"
     assert "Coder" in coder.system_prompt
     assert lead.system_prompt == "Sadece Rust yaz."
+
+
+def test_oversized_local_models_are_downgraded() -> None:
+    """8 GB VRAM'e sığmayan 27B yerel modeller güvenli modele indirilmeli."""
+    from coddur.pipeline import merge_pipeline_with_defaults
+
+    merged = merge_pipeline_with_defaults(
+        [
+            {
+                "role": "lead",
+                "provider": "lmstudio",
+                "model": "qwen3.8-27b-heretic-abliterated-uncensored",
+                "fallback_provider": "lmstudio",
+                "fallback_model": "qwen3.8-27b-heretic-abliterated-uncensored",
+            },
+            {
+                "role": "coder",
+                "provider": "nvidia",
+                "model": "qwen3.8-27b-heretic-abliterated-uncensored",
+            },
+        ]
+    )
+    lead = next(s for s in merged if s.role == "lead")
+    coder = next(s for s in merged if s.role == "coder")
+    assert lead.model == "google/gemma-4-12b-qat"
+    assert lead.fallback_model == "google/gemma-4-12b-qat"
+    # Bulut sağlayıcısında model adı korunur (VRAM kısıtı yok).
+    assert coder.model == "qwen3.8-27b-heretic-abliterated-uncensored"
 
 
 def test_parse_plan_steps_and_project_store(tmp_path: Path) -> None:

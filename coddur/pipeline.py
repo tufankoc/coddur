@@ -14,6 +14,32 @@ DEFAULT_PRESETS_PATH = ROOT_DIR / "config" / "pipeline_presets.yaml"
 BudgetTier = Literal["free_local", "expensive_escalation"]
 ProviderKind = Literal["lmstudio", "nvidia", "openai_compatible"]
 
+# RTX 5060 (8 GB VRAM) tek başına bu modelleri yükleyemez. Bir proje eski
+# varsayılanla (27B) kaydedilmişse zincir "ProviderError: LM Studio bağlantı
+# hatası" ile düşer; bu yüzden birleştirme sırasında güvenli modele indirilir.
+OVERSIZED_LOCAL_MODELS = {
+    "qwen3.8-27b-heretic-abliterated-uncensored",
+    "qwen3.8-27b-uncensored-hauhaucs-aggressive-mtp",
+}
+LOCAL_8GB_FALLBACK = "google/gemma-4-12b-qat"
+
+
+def fit_local_models(stages: List[AgentStage]) -> List[AgentStage]:
+    """8 GB VRAM'e sığmayan yerel model atamalarını güvenli modele çevirir."""
+    for stage in stages:
+        if stage.provider == "lmstudio" and stage.model in OVERSIZED_LOCAL_MODELS:
+            stage.model = LOCAL_8GB_FALLBACK
+            if stage.editor_model in OVERSIZED_LOCAL_MODELS:
+                stage.editor_model = LOCAL_8GB_FALLBACK
+            if stage.weak_model in OVERSIZED_LOCAL_MODELS:
+                stage.weak_model = LOCAL_8GB_FALLBACK
+        if (
+            stage.fallback_provider == "lmstudio"
+            and stage.fallback_model in OVERSIZED_LOCAL_MODELS
+        ):
+            stage.fallback_model = LOCAL_8GB_FALLBACK
+    return stages
+
 
 class AgentStage(BaseModel):
     role: str
@@ -65,7 +91,7 @@ def merge_pipeline_with_defaults(
     """Projeye özel ajan/prompt verilmezse varsayılanı kullanır; verilenleri üstüne yazar."""
     base = [s.model_copy(deep=True) for s in (defaults or load_default_pipeline())]
     if not custom_stages:
-        return base
+        return fit_local_models(base)
 
     by_role = {s.role: s for s in base}
     merged: List[AgentStage] = []
@@ -87,7 +113,36 @@ def merge_pipeline_with_defaults(
     for stage in base:
         if stage.role not in seen:
             merged.append(stage)
-    return merged
+    return fit_local_models(merged)
+
+
+def _needs_local_fit(stages: List[Dict]) -> bool:
+    for item in stages:
+        if item.get("provider") == "lmstudio" and item.get("model") in OVERSIZED_LOCAL_MODELS:
+            return True
+        if (
+            item.get("fallback_provider") == "lmstudio"
+            and item.get("fallback_model") in OVERSIZED_LOCAL_MODELS
+        ):
+            return True
+    return False
+
+
+def migrate_project_pipelines(store) -> int:
+    """Eski 27B varsayılanıyla kaydedilmiş proje pipeline'larını 8 GB'a uyarlar.
+
+    Sunucu açılışında çalışır; böylece arayüzde ve kayıtlı projede kalan
+    27B atamaları yüklenemeyen modele göndermeye devam etmez.
+    """
+    changed = 0
+    for proj in store.list_projects():
+        raw = proj.get("pipeline") or []
+        if not raw or not _needs_local_fit(raw):
+            continue
+        merged = [s.model_dump() for s in merge_pipeline_with_defaults(raw)]
+        store.update_project_pipeline(str(proj["id"]), merged)
+        changed += 1
+    return changed
 
 
 def load_presets(path: Path = DEFAULT_PRESETS_PATH) -> List[Dict]:
@@ -125,4 +180,4 @@ def apply_preset(
         data = stage.model_dump()
         data.update(overrides.get(stage.role) or {})
         result.append(AgentStage.model_validate(data))
-    return result
+    return fit_local_models(result)

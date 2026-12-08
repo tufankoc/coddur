@@ -62,7 +62,7 @@ presets:
         disable_thinking: true
         max_tokens: 4096
         fallback_provider: lmstudio
-        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        fallback_model: "google/gemma-4-12b-qat"
       coder:
         provider: nvidia
         model: "poolside/laguna-xs-2.1"
@@ -76,7 +76,7 @@ presets:
         model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
         max_tokens: 4096
         fallback_provider: lmstudio
-        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        fallback_model: "google/gemma-4-12b-qat"
       tester:
         provider: nvidia
         model: "nvidia/nemotron-3.5-bolt-e4b"
@@ -88,7 +88,7 @@ presets:
         model: "nvidia/nemotron-3-ultra-550b-a55b"
         max_tokens: 4096
         fallback_provider: lmstudio
-        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        fallback_model: "google/gemma-4-12b-qat"
 
   hybrid_cloud_brain:
     label: "Hibrit: Bulut Beyin + Yerel Eller"
@@ -107,7 +107,7 @@ presets:
         disable_thinking: true
         max_tokens: 4096
         fallback_provider: lmstudio
-        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        fallback_model: "google/gemma-4-12b-qat"
       coder:
         provider: lmstudio
         model: "qwen2.5-coder-14b-instruct"
@@ -119,7 +119,7 @@ presets:
         model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
         max_tokens: 4096
         fallback_provider: lmstudio
-        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        fallback_model: "google/gemma-4-12b-qat"
       tester:
         provider: lmstudio
         model: "qwen/qwen3-4b-2507"
@@ -130,7 +130,7 @@ presets:
         model: "nvidia/nemotron-3-ultra-550b-a55b"
         max_tokens: 4096
         fallback_provider: lmstudio
-        fallback_model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        fallback_model: "google/gemma-4-12b-qat"
 
   nvidia_heavy:
     label: "NVIDIA Ağır (Kimi K3.1 Pro)"

@@ -48,7 +48,7 @@ class ModelProfile(BaseModel):
 
 
 class CoddurConfig(BaseModel):
-    default_profile: str = "hybrid_27b_14b"
+    default_profile: str = "gemma_12b_coder"
     lmstudio: LMStudioSettings = Field(default_factory=LMStudioSettings)
     providers: Dict[str, ProviderSettings] = Field(default_factory=dict)
     profiles: Dict[str, ModelProfile] = Field(default_factory=dict)

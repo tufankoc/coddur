@@ -31,6 +31,7 @@ from coddur.pipeline import (
     load_default_pipeline,
     load_presets,
     merge_pipeline_with_defaults,
+    migrate_project_pipelines,
 )
 from coddur.project_map import refresh_project_map
 from coddur.providers import (
@@ -160,6 +161,26 @@ def create_app() -> FastAPI:
             return None
         return None
 
+    async def _win_request(
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 6.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Windows 5060 sunucusuna istek atar; yereldeysek veya erişilemezse None."""
+        if os.name == "nt":
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.request(
+                    method, f"{windows_node.coddur_url}{path}", json=payload
+                )
+                if r.status_code == 200:
+                    return r.json()
+        except Exception:
+            return None
+        return None
+
     app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.9.0")
     app.state.config = config
     app.state.store = store
@@ -259,6 +280,9 @@ def create_app() -> FastAPI:
         recovered = recover_stale_tasks(store)
         if recovered:
             print(f"[coddur] {recovered} yarıda kalmış görev 'interrupted' olarak işaretlendi.")
+        migrated = migrate_project_pipelines(store)
+        if migrated:
+            print(f"[coddur] {migrated} proje pipeline'ı 8 GB VRAM'e uyarlandı.")
         recovered_prompts = recover_pending_followups(store, config.default_profile)
         if recovered_prompts:
             print(f"[coddur] {recovered_prompts} görev için işlenmemiş ek talimat kurtarıldı (devam görevi oluşturuldu).")
@@ -564,10 +588,39 @@ def create_app() -> FastAPI:
 
     @app.get("/api/projects")
     async def list_projects() -> dict:
-        return {"projects": store.list_projects()}
+        local_projects = store.list_projects()
+        remote_data = await _win_get("/api/projects")
+        if not remote_data:
+            return {"projects": local_projects}
+        seen = {p["id"] for p in local_projects}
+        merged = list(local_projects)
+        for rp in remote_data.get("projects") or []:
+            if rp.get("id") not in seen:
+                rp = dict(rp)
+                rp["remote_host"] = "windows_5060"
+                merged.append(rp)
+        merged.sort(key=lambda p: p.get("created_at") or "", reverse=True)
+        return {"projects": merged}
 
     @app.post("/api/projects")
     async def create_project(req: CreateProjectRequest) -> dict:
+        # Windows hedefli proje Windows'ta oluşturulmalı: workspace yolu ve
+        # görevler orada yaşıyor. Aksi halde Mac'te kaydedilen proje kimliği
+        # Windows tarafında bulunamaz.
+        if req.target_host == "windows_5060" and os.name != "nt":
+            payload = req.model_dump()
+            payload["workspace"] = None
+            try:
+                remote = await asyncio.to_thread(
+                    windows_node.forward_task, "/api/projects", payload
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502, detail=f"Windows 5060 proje oluşturma hatası: {exc}"
+                ) from exc
+            remote["remote_host"] = "windows_5060"
+            return remote
+
         inferred_name = req.name.strip()
         if not inferred_name:
             tail = req.repo_url.strip().rstrip("/").split("/")[-1]
@@ -596,6 +649,12 @@ def create_app() -> FastAPI:
     async def update_project(project_id: str, req: UpdateProjectRequest) -> dict:
         proj = store.get_project(project_id)
         if not proj:
+            remote = await _win_request(
+                "PUT", f"/api/projects/{project_id}", req.model_dump(exclude_none=True)
+            )
+            if remote:
+                remote["remote_host"] = "windows_5060"
+                return remote
             raise HTTPException(status_code=404, detail="Proje bulunamadı")
         store.update_project(project_id, **req.model_dump(exclude_none=True))
         return store.get_project(project_id) or {}
@@ -604,6 +663,9 @@ def create_app() -> FastAPI:
     async def get_project_map(project_id: str) -> dict:
         proj = store.get_project(project_id)
         if not proj:
+            remote = await _win_get(f"/api/projects/{project_id}/map", timeout=20.0)
+            if remote:
+                return remote
             raise HTTPException(status_code=404, detail="Proje bulunamadı")
         ws = Path(proj["workspace"]).expanduser().resolve()
         ws.mkdir(parents=True, exist_ok=True)
@@ -621,6 +683,12 @@ def create_app() -> FastAPI:
     async def update_project_pipeline(project_id: str, req: UpdatePipelineRequest) -> dict:
         proj = store.get_project(project_id)
         if not proj:
+            remote = await _win_request(
+                "PUT", f"/api/projects/{project_id}/pipeline", req.model_dump()
+            )
+            if remote:
+                remote["remote_host"] = "windows_5060"
+                return remote
             raise HTTPException(status_code=404, detail="Proje bulunamadı")
         merged = [s.model_dump() for s in merge_pipeline_with_defaults(req.pipeline)]
         store.update_project_pipeline(project_id, merged)
@@ -718,8 +786,23 @@ def create_app() -> FastAPI:
     @app.post("/api/projects/{project_id}/run")
     async def run_project(project_id: str, req: RunProjectRequest) -> dict:
         proj = store.get_project(project_id)
+        remote_project = False
+        if not proj:
+            remote_data = await _win_get("/api/projects")
+            proj = next(
+                (
+                    p
+                    for p in (remote_data or {}).get("projects", [])
+                    if p.get("id") == project_id
+                ),
+                None,
+            )
+            remote_project = proj is not None
         if not proj:
             raise HTTPException(status_code=404, detail="Proje bulunamadı")
+        if remote_project:
+            proj = dict(proj)
+            proj["target_host"] = "windows_5060"
         goal = (req.goal or proj.get("brief") or proj.get("description") or "").strip()
         if not goal:
             raise HTTPException(

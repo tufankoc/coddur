@@ -2040,6 +2040,25 @@ class PipelineEngine:
                     f"cycle={cycle} ok={ok} changed={changed_now} out={test_out[:600]}",
                 )
 
+                # Başarısız TODO varsa tur PASS sayılmaz. Aksi halde yalnızca
+                # illustrator/mcp gibi bir adım düşse bile "testler geçti" denip
+                # görev hiçbir şey yapmadan completed olabiliyordu.
+                failed_steps = [s for s in cycle_steps if s.get("status") == "failed"]
+                if ok and failed_steps:
+                    ok = False
+                    failed_lines = "\n".join(
+                        f"- #{s['index']} [{s['assigned_to']}] {s['title']}" for s in failed_steps
+                    )
+                    test_out = (
+                        f"{len(failed_steps)} TODO başarısız oldu; tur PASS sayılmadı:\n"
+                        f"{failed_lines}\n\n{test_out}"
+                    )
+                    await self._log(
+                        task_id,
+                        f"[tur {cycle} • tester] {len(failed_steps)} TODO başarısız — tur PASS sayılmıyor.",
+                        on_log,
+                    )
+
                 await self._log(task_id, f"[tur {cycle} • tester] Toplu Test Sonucu: {'PASS' if ok else 'FAIL'}", on_log)
 
                 if ok:

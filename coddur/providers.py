@@ -156,7 +156,9 @@ class ResolvedProvider:
 
     @property
     def timeout(self) -> float:
-        return 900.0 if self.is_local else 240.0
+        # Yerel 8B/12B modeller 8192 bağlamda uzun yanıt üretirken 15 dk asılı
+        # kalabiliyordu; 6 dk sonra hata verip zincirin devam etmesini sağla.
+        return 360.0 if self.is_local else 240.0
 
 
 DEFAULT_PROVIDER_SETTINGS: Dict[str, ProviderSettings] = {

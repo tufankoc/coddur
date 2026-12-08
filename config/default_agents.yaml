@@ -8,6 +8,7 @@ default_pipeline:
     enabled: true
     provider: lmstudio
     model: "deepseek/deepseek-r1-0528-qwen3-8b"
+    max_tokens: 3072
     budget_tier: free_local
     max_calls_per_run: 5
     system_prompt: |
@@ -19,6 +20,7 @@ default_pipeline:
     enabled: true
     provider: lmstudio
     model: "google/gemma-4-12b-qat"
+    max_tokens: 1536
     budget_tier: free_local
     max_calls_per_run: 8
     system_prompt: |
@@ -41,6 +43,7 @@ default_pipeline:
     enabled: true
     provider: lmstudio
     model: "qwen2.5-coder-14b-instruct"
+    max_tokens: 4096
     editor_model: "qwen2.5-coder-14b-instruct"
     weak_model: "qwen/qwen3-4b-2507"
     budget_tier: free_local
@@ -54,6 +57,7 @@ default_pipeline:
     enabled: true
     provider: lmstudio
     model: "qwen/qwen3-4b-2507"
+    max_tokens: 768
     budget_tier: free_local
     max_calls_per_run: 12
     system_prompt: |
@@ -67,6 +71,7 @@ default_pipeline:
     enabled: true
     provider: lmstudio
     model: "qwen/qwen3-4b-2507"
+    max_tokens: 1024
     budget_tier: free_local
     max_calls_per_run: 10
     system_prompt: |
@@ -78,6 +83,7 @@ default_pipeline:
     enabled: true
     provider: lmstudio
     model: "qwen/qwen3-4b-2507"
+    max_tokens: 2048
     budget_tier: free_local
     max_calls_per_run: 4
     system_prompt: |
@@ -89,6 +95,7 @@ default_pipeline:
     enabled: true
     provider: lmstudio
     model: "c4ai-command-r7b-12-2024-abliterated"
+    max_tokens: 4096
     budget_tier: free_local
     max_calls_per_run: 8
     system_prompt: |
@@ -100,6 +107,7 @@ default_pipeline:
     enabled: true
     provider: lmstudio
     model: "qwen/qwen3-4b-2507"
+    max_tokens: 1024
     budget_tier: free_local
     max_calls_per_run: 15
     system_prompt: |
@@ -111,6 +119,7 @@ default_pipeline:
     enabled: true
     provider: lmstudio
     model: "qwen/qwen3-4b-2507"
+    max_tokens: 512
     budget_tier: free_local
     max_calls_per_run: 6
     system_prompt: |
@@ -126,6 +135,7 @@ default_pipeline:
     enabled: true
     provider: lmstudio
     model: "google/gemma-4-12b-qat"
+    max_tokens: 2048
     budget_tier: free_local
     max_calls_per_run: 8
     system_prompt: |
