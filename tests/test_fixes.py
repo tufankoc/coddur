@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -293,6 +295,10 @@ def test_task_report_is_written_and_recorded(tmp_path: Path) -> None:
     (workspace / "README.md").write_text("değişti\n", encoding="utf-8")
 
     task = store.create_task(goal="Rapor testi", profile="p", workspace=str(workspace))
+    store.set_steps(
+        task["id"],
+        [{"index": 1, "title": "İlk TODO", "status": "done", "proof": "src/a.py yazıldı"}],
+    )
     engine = PipelineEngine(load_config(), store, memory=SageMemory(tmp_path / "sage.db"))
     report = engine._write_task_report(
         task, workspace, workspace, base, ["İlk TODO"], "1 passed", "Son özet"
@@ -302,6 +308,7 @@ def test_task_report_is_written_and_recorded(tmp_path: Path) -> None:
     text = report.read_text(encoding="utf-8")
     assert "Coddur Görev Raporu" in text
     assert "İlk TODO" in text
+    assert "src/a.py yazıldı" in text  # TODO kanıtı raporda görünür
     assert "README.md" in text  # commit edilmemiş değişiklik raporda görünür
     messages = store.list_agent_messages(task_id=task["id"])
     assert messages[-1]["role"] == "report"
@@ -688,3 +695,152 @@ def test_detect_syntax_check_for_python(tmp_path: Path) -> None:
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     cmd = detect_syntax_check(tmp_path)
     assert "compileall" in cmd
+
+
+def test_skills_loader_selects_relevant_and_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coddur import skills
+
+    lib = tmp_path / "lib"
+    for name, desc in [
+        ("tailwind-helper", "Tailwind CSS responsive design utilities"),
+        ("docker-pro", "Docker container build and compose"),
+        ("random-skill", "unrelated cooking recipes"),
+    ]:
+        folder = lib / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {desc}\n---\n# {name}\nGövde: {name}\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(skills, "_CATALOG_CACHE", {})
+
+    picked = skills.select_skills(
+        "tailwind responsive tasarım", role="coder", limit=2, max_chars=1000, dirs=[str(lib)]
+    )
+    assert picked and picked[0]["name"] == "tailwind-helper"
+    assert len(picked) <= 2
+    block = skills.format_skills_block(picked)
+    assert "RELEVANT SKILL PLAYBOOKS" in block
+    assert "tailwind-helper" in block
+
+
+def test_parse_commander_todos_mcp_format() -> None:
+    from coddur.engine import parse_commander_todos
+
+    todos = parse_commander_todos(
+        '1. [mcp] React dokümanı | MCP: context7/query-docs {"libraryId": "/react/react", "query": "hooks"}',
+        "yedek",
+    )
+    assert todos[0]["assigned_to"] == "mcp"
+    assert todos[0]["title"] == "React dokümanı"
+    assert todos[0]["custom_prompt"].startswith("MCP: context7/query-docs")
+
+
+def test_mcp_step_calls_fake_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from coddur import engine as engine_module
+
+    script = tmp_path / "fake_mcp.py"
+    script.write_text(
+        '''
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fake", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        args = msg["params"].get("arguments") or {}
+        result = {"content": [{"type": "text", "text": "echo: " + str(args.get("text", ""))}]}
+    else:
+        result = {}
+    if "id" in msg:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+''',
+        encoding="utf-8",
+    )
+
+    store = TaskStore(tmp_path / "t.db")
+    task = store.create_task(goal="mcp", profile="p", workspace=str(tmp_path / "ws"))
+    engine = PipelineEngine(load_config(), store, memory=SageMemory(tmp_path / "sage.db"))
+    monkeypatch.setattr(
+        engine_module,
+        "load_mcp_servers",
+        lambda: {"fake": {"command": sys.executable, "args": [str(script)], "timeout": 20}},
+    )
+
+    out = asyncio.run(
+        engine._run_mcp_step(task["id"], {"custom_prompt": 'MCP: fake/echo {"text": "merhaba"}'}, None)
+    )
+    assert out == "echo: merhaba"
+
+
+def test_task_budget_stops_runaway_chain(tmp_path: Path) -> None:
+    from coddur.engine import TaskBudgetExceeded
+
+    engine = PipelineEngine(
+        load_config(), TaskStore(tmp_path / "t.db"), memory=SageMemory(tmp_path / "sage.db")
+    )
+    engine._task_limits["t"] = {
+        "started": time.monotonic(),
+        "calls": 0,
+        "max_calls": 2,
+        "max_minutes": 60,
+    }
+    engine._check_task_budget("t")
+    engine._check_task_budget("t")
+    with pytest.raises(TaskBudgetExceeded):
+        engine._check_task_budget("t")
+
+
+def test_independent_verifier_blocks_on_issues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "ws"
+    _init_repo(workspace)
+    engine = PipelineEngine(
+        load_config(), TaskStore(tmp_path / "t.db"), memory=SageMemory(tmp_path / "sage.db")
+    )
+    verifier = AgentStage(role="verifier", label="V", provider="nvidia", model="m")
+
+    async def fake_issues(stage, prompt, counts, **kwargs):
+        return "ISSUES: eksik test"
+
+    monkeypatch.setattr(engine, "_call_chat_stage", fake_issues)
+    ok, verdict = asyncio.run(
+        engine._independent_verification(
+            verifier, "hedef", "", workspace, "1 passed", {}, "t", "", None, None
+        )
+    )
+    assert ok is False
+    assert "eksik test" in verdict
+
+    async def fake_ok(stage, prompt, counts, **kwargs):
+        return "VERIFIED"
+
+    monkeypatch.setattr(engine, "_call_chat_stage", fake_ok)
+    ok2, _ = asyncio.run(
+        engine._independent_verification(
+            verifier, "hedef", "", workspace, "1 passed", {}, "t", "", None, None
+        )
+    )
+    assert ok2 is True
+
+
+def test_journal_hash_chain_and_tamper_detection(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path / "t.db")
+    task = store.create_task(goal="a", profile="p", workspace=str(tmp_path / "ws"))
+    store.append_journal(task["id"], "task.started", "hedef")
+    store.append_journal(task["id"], "cycle.test", "ok=True")
+    assert store.verify_journal(task["id"]) is True
+    assert store.journal_head(task["id"])
+
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE journal SET payload = 'kurcalandi' WHERE task_id = ? AND kind = 'task.started'",
+            (task["id"],),
+        )
+    assert store.verify_journal(task["id"]) is False

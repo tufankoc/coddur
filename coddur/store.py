@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -90,6 +91,20 @@ class TaskStore:
                     status TEXT NOT NULL,
                     duration_ms INTEGER DEFAULT 0,
                     note TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            # Hash zincirli denetim günlüğü: her kayıt öncekine bağlıdır (kurcalama tespiti).
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS journal (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    payload TEXT DEFAULT '',
+                    prev_hash TEXT DEFAULT '',
+                    hash TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 )
                 """
@@ -429,6 +444,51 @@ class TaskStore:
         if not task:
             return []
         return list((task.get("metadata") or {}).get("user_prompts") or [])
+
+    # --- Hash zincirli denetim günlüğü (journal) ---
+    @staticmethod
+    def _journal_body(task_id: str, kind: str, payload: str) -> str:
+        return json.dumps(
+            {"task_id": task_id, "kind": kind, "payload": payload},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+
+    def append_journal(self, task_id: str, kind: str, payload: str = "") -> str:
+        body = self._journal_body(task_id, kind, payload)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT hash FROM journal WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)
+            ).fetchone()
+            prev = row["hash"] if row else ""
+            digest = hashlib.sha256((prev + body).encode("utf-8")).hexdigest()
+            conn.execute(
+                "INSERT INTO journal (task_id, kind, payload, prev_hash, hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (task_id, kind, payload[:4000], prev, digest, _utc_now()),
+            )
+        return digest
+
+    def verify_journal(self, task_id: str) -> bool:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM journal WHERE task_id = ? ORDER BY id ASC", (task_id,)
+            ).fetchall()
+        prev = ""
+        for row in rows:
+            if row["prev_hash"] != prev:
+                return False
+            body = self._journal_body(row["task_id"], row["kind"], row["payload"])
+            if hashlib.sha256((prev + body).encode("utf-8")).hexdigest() != row["hash"]:
+                return False
+            prev = row["hash"]
+        return True
+
+    def journal_head(self, task_id: str) -> str:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT hash FROM journal WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)
+            ).fetchone()
+        return row["hash"] if row else ""
 
     @staticmethod
     def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:

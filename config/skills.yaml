@@ -1,0 +1,12 @@
+# Coddur skill yükleyici (SKILL.md kütüphanesi).
+# Her TODO için rol + görev metniyle en çok örtüşen 1-2 skill gövdesi prompta eklenir.
+# Tüm kütüphaneyi bağlama dökmek yerine yalnız gerekli olanlar okunur.
+
+skills:
+  enabled: true
+  max_skills_per_step: 2
+  max_chars: 3500
+  dirs:
+    - "~/.gemini/skills-library"
+    - "~/.gemini/config/skills"
+    - "skills"

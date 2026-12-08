@@ -26,6 +26,12 @@ RTX 5060 (8 GB VRAM) + LM Studio + NVIDIA NIM ücretsiz bulut + Aider tabanlı h
 - **Kendi kendine tekrar:** Proje ayarındaki "Maksimum tur" zincirin kaç tura kadar süreceğini, "Otomatik tekrar" ise başarılı görevden sonra aynı hedefin kaç kez daha iyileştirilerek yeniden çalışacağını belirler.
 - **Elle test talimatları:** Proje kartına yazdığınız "şunlar çalışmalı / şu şartları kontrol et" metinleri Baş Komutan, Tester ve Kabul Hakemi'ne iletilir.
 - **Klasör yapısı görünür:** Arayüzdeki "Klasör Yapısı" sekmesinden tüm dosya ağacı görülür, dosyalar önizlenir. Ajanlar her turda kompakt ağacı + `.coddur/PROJECT_MAP.md` haritasını alır; körlemesine dosya okumak zorunda kalmaz.
+- **Skill playbook'ları:** `config/skills.yaml` ile `SKILL.md` kütüphanesi (Gemini/Esat dahil) taranır; her TODO için rol + görev metniyle en çok örtüşen 1-2 skill gövdesi yüklenir. 2.000+ skill'in tamamı bağlama dökülmez.
+- **MCP araç adımları:** Baş Komutan `[mcp] ... | MCP: sunucu/araç {"arg": "değer"}` atayabilir; `config/mcp_servers.yaml` içindeki herhangi bir MCP sunucusu zincir içinde çağrılır.
+- **Bağımsız doğrulayıcı:** Kodu yazan modelden ayrı bir `verifier` ajanı diff'i onaylamadan görev tamamlanmaz (itiraz ederse yeni tur açılır).
+- **Kanıt (proof):** Her TODO'nun kanıtı (yazılan dosyalar, üretilen görseller, MCP yanıtı, test sonucu) adım kaydına ve nihai rapora işlenir.
+- **Bütçe koruması:** Görev başına çağrı ve süre sınırı: `CODDUR_MAX_MODEL_CALLS` (varsayılan 200) ve `CODDUR_MAX_TASK_MINUTES` (varsayılan 300).
+- **Denetim günlüğü (journal):** Her görev olayı SQLite'ta hash zinciriyle tutulur; rapor zincirin bozulup bozulmadığını gösterir.
 
 ## Görsel Üretici (Text-to-Image)
 

@@ -159,7 +159,7 @@ def create_app() -> FastAPI:
             return None
         return None
 
-    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.7.0")
+    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.8.0")
     app.state.config = config
     app.state.store = store
     app.state.orchestrator = orchestrator

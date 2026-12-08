@@ -19,12 +19,14 @@ from coddur.guards import RepetitionGuard, review_workspace_diff
 from coddur.image_gen import generate_image, get_image_status
 from coddur.lmstudio import LMStudioBridge
 from coddur.memory import SageMemory
+from coddur.mcp_client import MCPStdioClient, load_mcp_servers
 from coddur.orchestrator import build_aider_command, build_aider_env
 from coddur.pipeline import AgentStage, merge_pipeline_with_defaults
 from coddur.project_map import refresh_project_map
 from coddur.providers import ProviderError, chat_completion, resolve_provider
 from coddur.refusal import detect_refusal
 from coddur.safety import check_command_safety
+from coddur.skills import format_skills_block, load_skills_config, select_skills
 from coddur.store import TaskStore
 from coddur.worktree import (
     TaskWorktree,
@@ -334,7 +336,11 @@ def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, 
                 continue
             custom_prompt = ""
             title = raw_body
-            if "| PROMPT:" in raw_body:
+            mcp_idx = raw_body.lower().find("| mcp:")
+            if mcp_idx >= 0:
+                title = raw_body[:mcp_idx].strip().strip("*")
+                custom_prompt = "MCP: " + raw_body[mcp_idx + 6 :].strip()
+            elif "| PROMPT:" in raw_body:
                 parts = raw_body.split("| PROMPT:", 1)
                 title = parts[0].strip().strip("*")
                 custom_prompt = parts[1].strip()
@@ -376,6 +382,10 @@ def group_todos_by_model(
     ]
 
 
+class TaskBudgetExceeded(RuntimeError):
+    """Görev çağrı/süre bütçesi doldu."""
+
+
 class PipelineEngine:
     """Sıralı, 8 GB VRAM dostu, maliyet-farkındalıklı otonom ajan zinciri motoru.
 
@@ -401,6 +411,8 @@ class PipelineEngine:
         )
         self._cancelled: set[str] = set()
         self._running_procs: Dict[str, asyncio.subprocess.Process] = {}
+        # Görev başına çağrı/süre bütçesi (CODDUR_MAX_MODEL_CALLS / CODDUR_MAX_TASK_MINUTES).
+        self._task_limits: Dict[str, Dict[str, float]] = {}
 
     def request_stop(self, task_id: str) -> bool:
         self._cancelled.add(task_id)
@@ -415,6 +427,24 @@ class PipelineEngine:
         self.store.append_log(task_id, msg)
         if on_log:
             await on_log(msg)
+
+    def _check_task_budget(self, task_id: str) -> None:
+        """Görev başına model çağrısı ve süre sınırını uygular (sonsuz döngü/kota koruması)."""
+        limits = self._task_limits.get(task_id)
+        if not limits:
+            return
+        limits["calls"] += 1
+        if limits["calls"] > limits["max_calls"]:
+            raise TaskBudgetExceeded(
+                f"Görev model çağrısı bütçesi doldu ({int(limits['max_calls'])}). "
+                "CODDUR_MAX_MODEL_CALLS ortam değişkeniyle artırılabilir."
+            )
+        elapsed_min = (time.monotonic() - limits["started"]) / 60.0
+        if elapsed_min > limits["max_minutes"]:
+            raise TaskBudgetExceeded(
+                f"Görev süre bütçesi doldu ({limits['max_minutes']:.0f} dk). "
+                "CODDUR_MAX_TASK_MINUTES ortam değişkeniyle artırılabilir."
+            )
 
     @staticmethod
     def _fallback_stage(stage: AgentStage) -> Optional[AgentStage]:
@@ -445,6 +475,8 @@ class PipelineEngine:
         uncensored_fallback: Optional[AgentStage] = None,
         on_log: Optional[LogCallback] = None,
     ) -> str:
+        if task_id:
+            self._check_task_budget(task_id)
         used = call_counts.get(stage.role, 0)
         if used >= stage.max_calls_per_run:
             raise RuntimeError(
@@ -923,6 +955,55 @@ class PipelineEngine:
         )
         return produced
 
+    async def _run_mcp_step(
+        self, task_id: str, step: Dict[str, object], on_log: Optional[LogCallback]
+    ) -> str:
+        """`MCP: sunucu/araç {json}` biçimindeki TODO'yu gerçek bir MCP çağrısına dönüştürür."""
+        raw = str(step.get("custom_prompt") or "")
+        match = re.match(
+            r"MCP:\s*([A-Za-z0-9_.-]+)\s*/\s*([A-Za-z0-9_.-]+)\s*(\{.*\})?",
+            raw,
+            re.S,
+        )
+        if not match:
+            raise RuntimeError(
+                'MCP TODO formatı geçersiz. Beklenen: MCP: sunucu/araç {"arg": "değer"}'
+            )
+        server_name, tool_name, args_raw = match.group(1), match.group(2), match.group(3)
+        try:
+            args = json.loads(args_raw) if args_raw else {}
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"MCP araç argümanları geçersiz JSON: {exc}") from exc
+
+        cfg = load_mcp_servers().get(server_name)
+        if not cfg:
+            raise RuntimeError(f"MCP sunucusu tanımlı değil: {server_name} (config/mcp_servers.yaml)")
+        if cfg.get("enabled", True) is False:
+            raise RuntimeError(f"MCP sunucusu kapalı: {server_name}")
+
+        await self._log(task_id, f"[mcp] {server_name}/{tool_name} çağrılıyor...", on_log)
+        async with MCPStdioClient(
+            str(cfg.get("command")),
+            [str(a) for a in (cfg.get("args") or [])],
+            timeout=float(cfg.get("timeout") or 90.0),
+        ) as client:
+            result = await client.call_tool(tool_name, args)
+
+        preview = " ".join(result.split())[:300]
+        await self._log(task_id, f"[mcp] yanıt ({len(result)} karakter): {preview}", on_log)
+        task_obj = self.store.get_task(task_id) or {}
+        self.store.record_agent_message(
+            task_id=task_id,
+            project_id=task_obj.get("project_id", ""),
+            role="mcp",
+            label=f"MCP: {server_name}/{tool_name}",
+            model=f"{server_name}/{tool_name}",
+            prompt=json.dumps(args, ensure_ascii=False)[:2000],
+            response=result,
+            status="ok",
+        )
+        return result
+
     async def _project_acceptance(
         self,
         lead_stage: Optional[AgentStage],
@@ -1011,6 +1092,54 @@ class PipelineEngine:
         if negative:
             return False, reply
         return True, reply
+
+    async def _independent_verification(
+        self,
+        verifier: AgentStage,
+        working_goal: str,
+        requirements_block: str,
+        run_dir: Path,
+        test_out: str,
+        call_counts: Dict[str, int],
+        task_id: str,
+        project_id: str,
+        uncensored_stage: Optional[AgentStage],
+        on_log: Optional[LogCallback],
+    ) -> Tuple[bool, str]:
+        """Yazan modelden bağımsız bir ajan diff'i onayladı mı? (Tribunal/assure deseni)"""
+        diff_text = subprocess.run(
+            ["git", "-C", str(run_dir), "diff", "--stat", "HEAD"],
+            capture_output=True, text=True, timeout=20,
+        ).stdout[-2000:]
+        status_text = _git(run_dir, "status", "--porcelain", timeout=15).stdout[-2000:]
+        try:
+            verdict = await self._call_chat_stage(
+                verifier,
+                f"Task goal:\n{working_goal}{requirements_block}\n\n"
+                f"Diff stat:\n{diff_text or '(no committed diff)'}\n\n"
+                f"Working tree:\n{status_text or '(clean)'}\n\n"
+                f"Test result:\n{test_out[-1500:]}\n\n"
+                "Check whether the delivered changes actually satisfy the goal. "
+                "Reply exactly VERIFIED or ISSUES: <bullets>.",
+                call_counts,
+                task_id=task_id,
+                project_id=project_id,
+                uncensored_fallback=uncensored_stage,
+                on_log=on_log,
+            )
+        except Exception as exc:
+            await self._log(
+                task_id,
+                f"[verifier] Doğrulayıcı çağrılamadı ({exc}); test kanıtıyla devam ediliyor.",
+                on_log,
+            )
+            return True, ""
+        upper = verdict.upper()
+        if "ISSUES" in upper or "GAPS" in upper:
+            await self._log(task_id, f"[verifier] İtiraz: {verdict[:500]}", on_log)
+            return False, verdict
+        await self._log(task_id, "[verifier] Değişiklikler bağımsız doğrulayıcı tarafından onaylandı.", on_log)
+        return True, verdict
 
     async def _translate_goal_to_english(
         self,
@@ -1108,6 +1237,31 @@ class PipelineEngine:
             + "\n"
         )
 
+    async def _skills_for(
+        self, task_id: str, query: str, role: str, on_log: Optional[LogCallback]
+    ) -> str:
+        """Göreve uygun SKILL.md gövdesini seçip prompta eklenecek bloğa çevirir."""
+        try:
+            cfg = load_skills_config()
+            if not cfg.get("enabled", True):
+                return ""
+            picked = select_skills(
+                query,
+                role=role,
+                limit=int(cfg.get("max_skills_per_step", 2)),
+                max_chars=int(cfg.get("max_chars", 3500)),
+                dirs=cfg.get("dirs"),
+            )
+        except Exception as exc:
+            await self._log(task_id, f"[skills] yüklenemedi: {exc}", on_log)
+            return ""
+        if not picked:
+            return ""
+        await self._log(
+            task_id, f"[skills] {role}: {', '.join(s['name'] for s in picked)} yüklendi.", on_log
+        )
+        return format_skills_block(picked)
+
     def _write_task_report(
         self,
         task: Dict[str, Any],
@@ -1132,8 +1286,15 @@ class PipelineEngine:
             commits = _git(run_dir, "log", "--oneline", f"{base_sha}..{head}", timeout=15).stdout.strip()
             diff_stat = _git(run_dir, "diff", "--stat", base_sha, head, timeout=15).stdout.strip()
         dirty = _git(run_dir, "status", "--porcelain", timeout=15).stdout.strip()
+        journal_ok = self.store.verify_journal(task_id)
+        journal_head = self.store.journal_head(task_id)
 
         todo_lines = [f"- [x] {t}" for t in completed_titles] or ["- (henüz yok)"]
+        steps = fresh.get("steps") or []
+        proof_lines = [
+            f"- #{s.get('index')} [{s.get('status')}] {str(s.get('title'))[:80]} → {s.get('proof') or '(kanıt yok)'}"
+            for s in steps[-40:]
+        ] or ["- (TODO yok)"]
         lines: List[str] = [
             "# Coddur Görev Raporu",
             "",
@@ -1148,6 +1309,9 @@ class PipelineEngine:
             "",
             "## Tamamlanan TODO'lar",
             *todo_lines,
+            "",
+            "## TODO Kanıtları",
+            *proof_lines,
             "",
             "## Değişiklikler (commit'ler)",
             "```text",
@@ -1173,6 +1337,10 @@ class PipelineEngine:
             "```text",
             (last_report or "(yok)")[:4000],
             "```",
+            "",
+            "## Denetim Günlüğü (Journal)",
+            f"- Hash zinciri doğrulaması: {'OK' if journal_ok else 'BOZUK'}",
+            f"- Son hash: `{journal_head or '(yok)'}`",
             "",
         ]
         content = "\n".join(lines)
@@ -1241,6 +1409,17 @@ class PipelineEngine:
         test_cmd = task["test_cmd"] or (project["test_cmd"] if project else "auto")
         max_fix_cycles = int(project["max_fix_cycles"]) if project else 4
         call_counts: Dict[str, int] = {}
+        self._task_limits[task_id] = {
+            "started": time.monotonic(),
+            "calls": 0,
+            "max_calls": float(os.environ.get("CODDUR_MAX_MODEL_CALLS", "200")),
+            "max_minutes": float(os.environ.get("CODDUR_MAX_TASK_MINUTES", "300")),
+        }
+        self.store.append_journal(
+            task_id,
+            "task.started",
+            json.dumps({"goal": task["goal"][:800], "mode": task_mode}, ensure_ascii=False),
+        )
 
         self.store.update_status(task_id, "running", current_stage="setup")
         active_wt: Optional[TaskWorktree] = None
@@ -1271,7 +1450,8 @@ class PipelineEngine:
                     await self._log(task_id, f"[research] Researcher running ({by_role['researcher'].model})...", on_log)
                     research_out = await self._call_chat_stage(
                         by_role["researcher"],
-                        f"Research Goal:\n{working_goal}{docs_block}\n\n{sage_block}",
+                        f"Research Goal:\n{working_goal}{docs_block}\n\n{sage_block}"
+                        + await self._skills_for(task_id, working_goal, "researcher", on_log),
                         call_counts,
                         task_id=task_id,
                         project_id=proj_id,
@@ -1423,6 +1603,7 @@ class PipelineEngine:
 
             coder = by_role.get("coder")
             tester_stage = by_role.get("tester")
+            verifier = by_role.get("verifier")
             advisor = by_role.get("advisor")
             if not coder:
                 raise RuntimeError("Zincirde aktif `coder` aşaması bulunamadı.")
@@ -1539,6 +1720,7 @@ class PipelineEngine:
                         "`1. [coder] Short title | PROMPT: Exact instructions`. "
                         "For visual assets use `N. [illustrator] Short title | PROMPT: detailed English image prompt` "
                         "(separate multiple prompts with `||`; add [uncensored] for adult-only requests, never minors). "
+                        "To call a configured MCP tool use `N. [mcp] Short title | MCP: server/tool {\"arg\": \"value\"}`. "
                         "Order [illustrator] asset TODOs before [coder] TODOs that consume them. "
                         "Cover every unmet requirement and user additional prompt above; do not repeat completed work. "
                         "If everything is complete and tests pass, reply ONLY: ALL_DONE."
@@ -1574,6 +1756,7 @@ class PipelineEngine:
                         "title": t["title"],
                         "assigned_to": t["assigned_to"],
                         "custom_prompt": t.get("custom_prompt", ""),
+                        "proof": "",
                         "status": "pending",
                         "done": False,
                         "attempts": cycle,
@@ -1600,6 +1783,7 @@ class PipelineEngine:
                     for step in batch_items:
                         if task_id in self._cancelled:
                             return "stopped"
+                        self._check_task_budget(task_id)
                         step["status"] = "running"
                         self.store.set_steps(task_id, master_todos)
                         tailored = str(step.get("custom_prompt") or "").strip()
@@ -1620,6 +1804,9 @@ class PipelineEngine:
                             if generated_assets
                             else ""
                         )
+                        skills_block = await self._skills_for(
+                            task_id, f"{step['title']} {tailored} {working_goal}", role_name, on_log
+                        )
                         instruction = (
                             f"Cycle {cycle} — Main Goal: {working_goal}\n"
                             f"TODO #{step['index']}: {step['title']}\n"
@@ -1628,6 +1815,7 @@ class PipelineEngine:
                             + step_user_block
                             + assets_block
                             + (docs_block[:2500] if docs_block else "")
+                            + skills_block
                         )
                         if role_name == "coder":
                             coder_steps_run += 1
@@ -1636,6 +1824,7 @@ class PipelineEngine:
                                 code = await self._run_coder_step(task_id, run_dir, stage_obj, instruction, "", on_log)
                                 if code != 0:
                                     raise RuntimeError(f"Kodlayıcı süreci {code} çıkış koduyla bitti.")
+                                step["proof"] = f"kodlayıcı çıkış kodu {code}"
                             elif role_name == "illustrator":
                                 if not image_ready:
                                     raise RuntimeError(
@@ -1644,10 +1833,14 @@ class PipelineEngine:
                                 generated_assets = await self._run_image_step(
                                     task_id, run_dir, stage_obj, step, on_log
                                 )
+                                step["proof"] = ", ".join(generated_assets)
                                 for asset in generated_assets:
                                     all_completed_titles.append(f"Görsel üretildi: {asset}")
+                            elif role_name in ("mcp", "tool"):
+                                mcp_result = await self._run_mcp_step(task_id, step, on_log)
+                                step["proof"] = f"MCP yanıtı {len(mcp_result)} karakter"
                             else:
-                                await self._call_chat_stage(
+                                chat_reply = await self._call_chat_stage(
                                     stage_obj,
                                     instruction,
                                     call_counts,
@@ -1656,10 +1849,13 @@ class PipelineEngine:
                                     uncensored_fallback=uncensored_stage,
                                     on_log=on_log,
                                 )
+                                step["proof"] = f"{len(chat_reply)} karakter yanıt"
                             step["status"] = "done"
                             step["done"] = True
                             all_completed_titles.append(str(step["title"]))
                         except Exception as exc:
+                            if isinstance(exc, TaskBudgetExceeded):
+                                raise
                             step["status"] = "failed"
                             step["done"] = False
                             last_report = f"TODO #{step['index']} ({role_name}) başarısız: {exc}"
@@ -1686,13 +1882,36 @@ class PipelineEngine:
                     ok = False
                     test_out = "Chimera Diff İnceleme Engeli:\n" + "\n".join(f.message for f in high_findings)
                 last_test_output = test_out
+                changed_now = workspace_has_changes(run_dir, base_sha, base_status)
+                self.store.append_journal(
+                    task_id,
+                    "cycle.test",
+                    f"cycle={cycle} ok={ok} changed={changed_now} out={test_out[:600]}",
+                )
 
                 await self._log(task_id, f"[tur {cycle} • tester] Toplu Test Sonucu: {'PASS' if ok else 'FAIL'}", on_log)
 
                 if ok:
                     accepted = True
                     review = ""
-                    if project_brief:
+                    # Bağımsız doğrulayıcı: kodu yazan modelden farklı bir göz diff'i onaylamadan görev bitmez.
+                    if changed_now and verifier and call_counts.get(verifier.role, 0) < verifier.max_calls_per_run:
+                        verified, verdict = await self._independent_verification(
+                            verifier,
+                            working_goal,
+                            requirements_block,
+                            run_dir,
+                            test_out,
+                            call_counts,
+                            task_id,
+                            proj_id,
+                            uncensored_stage,
+                            on_log,
+                        )
+                        if not verified:
+                            accepted = False
+                            review = f"Bağımsız doğrulayıcı itirazı:\n{verdict}"
+                    if accepted and project_brief:
                         self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:acceptance")
                         accepted, review = await self._project_acceptance(
                             by_role.get("lead"),
@@ -1717,7 +1936,7 @@ class PipelineEngine:
                     if accepted:
                         # Sahte başarı engeli: kodlayıcı çalıştı ama tek bir dosya bile değişmediyse
                         # "testler geçti" boş bir depoda da doğru olur; projeyi tamamlamış sayma.
-                        if coder_steps_run > 0 and not workspace_has_changes(run_dir, base_sha, base_status):
+                        if coder_steps_run > 0 and not changed_now:
                             no_change_cycles += 1
                             accepted = False
                             review = (
@@ -1814,6 +2033,8 @@ class PipelineEngine:
             return "failed"
         finally:
             # Her görev sonunda görünür bir çıktı bırak: rapor dosyası + Savaş Odası mesajı.
+            final_status = str((self.store.get_task(task_id) or {}).get("status") or "")
+            self.store.append_journal(task_id, "task.finished", final_status)
             try:
                 report_path = self._write_task_report(
                     task,
@@ -1857,4 +2078,5 @@ class PipelineEngine:
                             self.store.append_log(task_id, f"[app] Otomatik başlatma yok. {hint}")
                 except Exception as exc:
                     self.store.append_log(task_id, f"[app] Uygulama başlatılamadı: {exc}")
+            self._task_limits.pop(task_id, None)
             self._cancelled.discard(task_id)

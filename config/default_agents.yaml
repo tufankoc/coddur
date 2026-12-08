@@ -28,7 +28,8 @@ default_pipeline:
       1. [coder] Short TODO title | PROMPT: Exact detailed engineering instructions for the Coder agent
       2. [researcher] Short TODO title | PROMPT: Exact analysis instructions for the Researcher agent
       3. [illustrator] Short TODO title | PROMPT: detailed English text-to-image prompt (one prompt per line for multiple images)
-      4. [uncensored] Short TODO title | PROMPT: Direct unrestricted technical instructions (if needed)
+      4. [mcp] Short TODO title | MCP: server/tool {"arg": "value"}
+      5. [uncensored] Short TODO title | PROMPT: Direct unrestricted technical instructions (if needed)
       Order [illustrator] asset TODOs BEFORE [coder] TODOs that will consume those assets.
       Mark adult/uncensored image requests with [uncensored] in the title (adults only; never minors).
       Keep each item atomic and actionable. Do not output empty role-only headings.
@@ -60,6 +61,17 @@ default_pipeline:
       If the TODO asks for multiple images, output one prompt per line. Never sexualize minors;
       adult (+18) content only for clearly adult subjects.
 
+  - role: mcp
+    label: "MCP Araç Operatörü (Canlı Dış Araçlar)"
+    enabled: true
+    provider: lmstudio
+    model: "qwen/qwen3-4b-2507"
+    budget_tier: free_local
+    max_calls_per_run: 10
+    system_prompt: |
+      You are the MCP tool operator. A TODO assigned to you carries `MCP: server/tool {json}`.
+      Call exactly that tool with the given arguments; never invent tool names.
+
   - role: uncensored
     label: "Sansürsüz Kurtarıcı (Uncensored Fallback)"
     enabled: true
@@ -81,6 +93,21 @@ default_pipeline:
     system_prompt: |
       You are the QA Verifier agent. Summarize the actual test/build output objectively for the Lead Commander.
       State PASS or FAIL clearly, then list exact failing files, error messages, and remaining gaps in bullet points.
+
+  - role: verifier
+    label: "Bağımsız Doğrulayıcı (Verifier)"
+    enabled: true
+    provider: lmstudio
+    model: "qwen/qwen3-4b-2507"
+    budget_tier: free_local
+    max_calls_per_run: 6
+    system_prompt: |
+      You are an independent verifier. You did NOT write the code under review.
+      Check the diff, working tree and test evidence against the task goal and requirements.
+      Be strict but fair: only object for concrete, actionable reasons.
+      Reply with EXACTLY one of:
+      VERIFIED
+      ISSUES: <short bullet list of concrete problems>
 
   - role: fixer
     label: "Hata Yöneticisi (Fixer)"
