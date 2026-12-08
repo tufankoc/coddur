@@ -20,7 +20,7 @@ presets:
         fallback_model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
       lead:
         provider: lmstudio
-        model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        model: "google/gemma-4-12b-qat"
         fallback_provider: nvidia
         fallback_model: "nvidia/nemotron-3.5-lightning-30b-a3b"
       coder:
@@ -31,7 +31,7 @@ presets:
         fallback_model: "poolside/laguna-xs-2.1"
       uncensored:
         provider: lmstudio
-        model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        model: "c4ai-command-r7b-12-2024-abliterated"
         fallback_provider: nvidia
         fallback_model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
       tester:
@@ -41,7 +41,7 @@ presets:
         fallback_model: "nvidia/nemotron-3.5-bolt-e4b"
       fixer:
         provider: lmstudio
-        model: "qwen3.8-27b-heretic-abliterated-uncensored"
+        model: "google/gemma-4-12b-qat"
         fallback_provider: nvidia
         fallback_model: "nvidia/nemotron-3-ultra-550b-a55b"
 

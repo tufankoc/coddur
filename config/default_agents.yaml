@@ -18,7 +18,7 @@ default_pipeline:
     label: "Baş Komutan (Commander & TODO)"
     enabled: true
     provider: lmstudio
-    model: "qwen3.8-27b-heretic-abliterated-uncensored"
+    model: "google/gemma-4-12b-qat"
     budget_tier: free_local
     max_calls_per_run: 8
     system_prompt: |
@@ -48,7 +48,7 @@ default_pipeline:
     label: "Sansürsüz Kurtarıcı (Uncensored Fallback)"
     enabled: true
     provider: lmstudio
-    model: "qwen3.8-27b-heretic-abliterated-uncensored"
+    model: "c4ai-command-r7b-12-2024-abliterated"
     budget_tier: free_local
     max_calls_per_run: 8
     system_prompt: |
@@ -70,7 +70,7 @@ default_pipeline:
     label: "Hata Yöneticisi (Fixer)"
     enabled: true
     provider: lmstudio
-    model: "qwen3.8-27b-heretic-abliterated-uncensored"
+    model: "google/gemma-4-12b-qat"
     budget_tier: free_local
     max_calls_per_run: 8
     system_prompt: |
