@@ -215,9 +215,35 @@ def test_illustrator_step_generates_multiple_images(
 def test_minor_sexual_prompts_are_blocked_but_adults_allowed() -> None:
     assert image_gen.prompt_safety_block("nude child on the beach +18")
     assert image_gen.prompt_safety_block("teen girl lingerie")
+    assert image_gen.prompt_safety_block("sexy girl")
     assert image_gen.prompt_safety_block("family having dinner in a modern house") == ""
     assert image_gen.prompt_safety_block("adult couple romantic portrait +18") == ""
+    assert image_gen.prompt_safety_block("sexy woman +18") == ""
     assert image_gen.prompt_safety_block("modern 3D house exterior render") == ""
+
+
+def test_partial_download_checkpoint_not_marked_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = tmp_path / "image"
+    models.mkdir()
+    install_log = tmp_path / "install.log"
+    monkeypatch.setattr(image_gen, "MODELS_DIR", models)
+    monkeypatch.setattr(image_gen, "INSTALL_LOG", install_log)
+
+    checkpoint = models / "Juggernaut-XL_v9.safetensors"
+    _fake_model(checkpoint, 60)
+    install_log.write_text(
+        "1 [1/2] Indiriliyor: Juggernaut-XL_v9.safetensors ...\n", encoding="utf-8"
+    )
+    assert image_gen.scan_image_models() == []  # yarım dosya hazır sayılmaz
+
+    install_log.write_text(
+        install_log.read_text(encoding="utf-8")
+        + "2     Tamamlandi (5.7 GB): Juggernaut-XL_v9.safetensors\n",
+        encoding="utf-8",
+    )
+    assert [m["id"] for m in image_gen.scan_image_models()] == ["Juggernaut-XL_v9.safetensors"]
 
 
 def test_generate_image_blocks_minor_sexual_prompt_before_running(

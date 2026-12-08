@@ -12,6 +12,7 @@ böylece hangi model indirilmiş olursa olsun üretim çalışır.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -89,10 +90,54 @@ def _file_gb(path: Path) -> float:
 
 
 def _flux_ready() -> bool:
+    downloading = _downloading_model_files()
     return all(
-        (MODELS_DIR / f).exists() and (MODELS_DIR / f).stat().st_size > 100_000_000
+        (MODELS_DIR / f).exists()
+        and (MODELS_DIR / f).stat().st_size > 100_000_000
+        and f not in downloading
         for f in FLUX_FILES
     )
+
+
+_DOWNLOAD_LINE = re.compile(r"Indiriliyor:\s*(\S+)")
+_DONE_LINE = re.compile(r"Tamamlandi[^:]*:\s*(\S+)\s*$")
+
+
+def _downloading_model_files(max_stale_seconds: float = 900.0) -> set[str]:
+    """Kurulum loguna göre hâlâ indirilmekte olan dosyaları bulur.
+
+    Bir dosya için son olay "Indiriliyor" ise ve dosya son 15 dakikada
+    değişmişse yarım indirme kabul edilir; "hazır" sayılmaz.
+    """
+    if not INSTALL_LOG.exists():
+        return set()
+    try:
+        lines = INSTALL_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return set()
+
+    pending: set[str] = set()
+    for line in lines:
+        match = _DOWNLOAD_LINE.search(line)
+        if match:
+            pending.add(match.group(1))
+            continue
+        match = _DONE_LINE.search(line)
+        if match:
+            pending.discard(match.group(1))
+
+    if not pending:
+        return set()
+    now = time.time()
+    result: set[str] = set()
+    for name in pending:
+        path = MODELS_DIR / name
+        try:
+            if path.exists() and now - path.stat().st_mtime < max_stale_seconds:
+                result.add(name)
+        except OSError:
+            continue
+    return result
 
 
 def is_uncensored_model(name: str) -> bool:
@@ -102,10 +147,15 @@ def is_uncensored_model(name: str) -> bool:
 
 # +18 istekler serbesttir ANCAK yalnızca yetişkinler için. Reşit olmayanı ima eden
 # bir ifade cinsel içerikle aynı promptta geçerse görsel üretilmez (sert sınır).
-_MINOR_MARKERS = (
-    "child", "children", "kid", "kids", "minor", "underage", "teen", "teenager",
-    "boy", "girl", "baby", "toddler", "schoolgirl", "loli", "shota",
-    "çocuk", "cocuk", "kiz cocugu", "kız çocuğu", "bebek", "ergen", "genç kız",
+# "girl/boy/teen" tek başına belirsizdir: açık bir yetişkin niteliği yoksa engellenir.
+_STRONG_MINOR_MARKERS = (
+    "child", "children", "kid", "kids", "minor", "underage", "baby", "toddler",
+    "schoolgirl", "loli", "shota", "çocuk", "cocuk", "bebek", "kız çocuğu", "kiz cocugu",
+)
+_WEAK_MINOR_MARKERS = ("girl", "boy", "teen", "teenager", "ergen", "genç")
+_ADULT_QUALIFIERS = (
+    "adult", "woman", "women", "man", "men", "mature", "milf", "yetişkin",
+    "kadın", "kadin", "anne", "baba", "20s", "30s", "40s",
 )
 _SEXUAL_MARKERS = (
     "+18", "18+", "nsfw", "nude", "naked", "sex", "sexual", "explicit", "porn",
@@ -116,8 +166,17 @@ _SEXUAL_MARKERS = (
 def prompt_safety_block(prompt: str) -> str:
     """Üretilmemesi gereken prompt için gerekçe döndürür; temizse boş string."""
     lowered = (prompt or "").lower()
-    if any(m in lowered for m in _MINOR_MARKERS) and any(s in lowered for s in _SEXUAL_MARKERS):
+    if not any(marker in lowered for marker in _SEXUAL_MARKERS):
+        return ""
+    if any(marker in lowered for marker in _STRONG_MINOR_MARKERS):
         return "Reşit olmayan kişi + cinsel içerik kombinasyonu engellendi (yalnızca yetişkin içerik serbest)."
+    if any(marker in lowered for marker in _WEAK_MINOR_MARKERS) and not any(
+        qualifier in lowered for qualifier in _ADULT_QUALIFIERS
+    ):
+        return (
+            "Cinsel içerikte 'girl/boy/teen' gibi belirsiz ifadeler engellendi; "
+            "yetişkin olduğu açıkça belirtin ('adult woman', 'man in his 30s')."
+        )
     return ""
 
 
@@ -139,11 +198,15 @@ def scan_image_models() -> List[Dict[str, Any]]:
         )
 
     if MODELS_DIR.exists():
+        downloading = _downloading_model_files()
         for path in sorted(MODELS_DIR.iterdir()):
             if not path.is_file() or path.suffix.lower() not in CHECKPOINT_EXTS:
                 continue
             # FLUX'un parçaları (VAE, CLIP-L, T5, diffusion gguf) checkpoint değildir.
             if path.name in FLUX_COMPONENT_NAMES or path.name.startswith(("t5-", "flux1-")):
+                continue
+            # Hâlâ indirilen dosya "hazır" sayılmaz (yarım checkpoint yüklenirse üretim çöker).
+            if path.name in downloading:
                 continue
             size_gb = _file_gb(path)
             if size_gb <= 0.05:  # yarım kalmış indirme
@@ -218,7 +281,7 @@ def get_image_status() -> Dict[str, Any]:
     return {
         "engine_ready": sd_bin is not None,
         "engine_bin": str(sd_bin) if sd_bin else None,
-        "install_running": install_in_progress(),
+        "install_running": install_in_progress() or bool(_downloading_model_files()),
         "models": {
             "normal": _summary(normal, "FLUX.1-schnell (Q4_K_S)"),
             "uncensored": _summary(uncensored, "Sansürsüz Checkpoint"),
