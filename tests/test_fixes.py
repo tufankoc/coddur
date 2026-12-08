@@ -752,6 +752,41 @@ def test_skills_loader_selects_relevant_and_caps(
     assert "tailwind-helper" in block
 
 
+def test_skills_loader_ignores_generic_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'web sitesi yap' gibi görevler reverse-engineer skill'ini yüklememeli."""
+    from coddur import skills
+
+    lib = tmp_path / "lib"
+    for name, desc in [
+        (
+            "reverse-engineer-anything",
+            "Reverse engineer native, managed, packaged, firmware and browser targets; "
+            "build agent environments of web applications; decompile code; source repository analysis.",
+        ),
+        ("tailwind-patterns", "Tailwind CSS responsive styling and theme tokens"),
+    ]:
+        folder = lib / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {desc}\n---\n# {name}\nGövde: {name}\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(skills, "_CATALOG_CACHE", {})
+
+    picked = skills.select_skills(
+        "React ile modern bir web sitesi yap; Tailwind kullan",
+        role="coder",
+        limit=2,
+        max_chars=1000,
+        dirs=[str(lib)],
+    )
+    names = [p["name"] for p in picked]
+    assert "reverse-engineer-anything" not in names
+    assert names and names[0] == "tailwind-patterns"
+
+
 def test_parse_commander_todos_mcp_format() -> None:
     from coddur.engine import parse_commander_todos
 

@@ -18,6 +18,21 @@ SKILLS_CONFIG_PATH = ROOT_DIR / "config" / "skills.yaml"
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.S)
 TOKEN_RE = re.compile(r"[A-Za-z0-9_ğüşıöçĞÜŞİÖÇ]{3,}")
 
+# Her skill açıklamasında geçen genel kelimeler. Bunlar eşleşme sayılırsa
+# "web sitesi yap" gibi bir görev alakasız (ör. reverse-engineer-anything)
+# skill'ini yükleyip promptu ve ajanı yanlış yöne çekiyor.
+GENERIC_TOKENS = {
+    "build", "building", "code", "coding", "app", "apps", "application",
+    "applications", "web", "website", "websites", "site", "sites", "page",
+    "pages", "project", "projects", "file", "files", "test", "tests",
+    "testing", "design", "designing", "source", "repository", "analysis",
+    "analyze", "create", "creating", "make", "making", "add", "adding",
+    "new", "use", "using", "used", "data", "user", "users", "system",
+    "systems", "work", "working", "task", "tasks", "agent", "agents",
+    "environment", "environments", "features", "guide", "ordinary", "live",
+    "instance", "capture", "explain", "compare", "versions", "architecture",
+}
+
 # Katalog süreç boyunca bir kez taranır (2.000+ klasör her adımda taranmasın).
 _CATALOG_CACHE: Dict[str, List[Dict[str, str]]] = {}
 
@@ -128,13 +143,21 @@ def select_skills(
     if not catalog:
         return []
 
-    tokens = set(TOKEN_RE.findall(f"{query} {role}".lower()))
+    tokens = set(TOKEN_RE.findall(f"{query} {role}".lower())) - GENERIC_TOKENS
+    if not tokens:
+        return []
     scored: List[tuple[int, Dict[str, str]]] = []
     for item in catalog:
-        haystack = f"{item['name']} {item['description']}".lower()
-        score = sum(1 for token in tokens if token in haystack)
-        if role and role.lower() in haystack:
-            score += 3
+        name_tokens = set(TOKEN_RE.findall(item["name"].lower()))
+        desc_tokens = set(TOKEN_RE.findall(item["description"].lower()))
+        matched = tokens & (name_tokens | desc_tokens)
+        if not matched:
+            continue
+        # Ayırt edici terimler eşleşsin; skill adındaki eşleşme iki kat ağırlıklı
+        # (ör. "tailwind" → tailwind-patterns), genel kelimeler sayılmaz.
+        score = len(matched) + 2 * len(tokens & name_tokens)
+        if role and role.lower() in desc_tokens:
+            score += 1
         # En az iki anlamlı örtüşme olmadan rastgele skill yükleme.
         if score >= 2:
             scored.append((score, item))
