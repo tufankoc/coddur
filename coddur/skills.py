@@ -6,6 +6,7 @@ Esat'ın iki kademeli modeli: 2.000+ skill'i bağlama dökmek yerine, her TODO i
 yalnız ilgili 1-2 SKILL.md gövdesi yüklenir (progressive disclosure).
 """
 
+import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -177,9 +178,22 @@ def select_skills(
     limit: int = 2,
     max_chars: int = 3500,
     dirs: Optional[List[str]] = None,
+    allowlist: Optional[List[str]] = None,
+    blocklist: Optional[List[str]] = None,
 ) -> List[Dict[str, str]]:
-    """Sorgu/rol ile en çok örtüşen skill'leri seçer ve gövdelerini yükler."""
+    """Sorgu/rol ile en çok örtüşen skill'leri seçer ve gövdelerini yükler.
+
+    `allowlist` verilirse yalnız o isimler değerlendirilir (rol bazlı kilitleme);
+    `blocklist` her zaman elenir. Bu, 2.000+ skill kataloğunda yanlış eşleşmeye
+    karşı kullanıcıya kesin bir kontrol verir.
+    """
     catalog = discover_skills(dirs)
+    if allowlist is not None:
+        allowed = {str(name).strip().lower() for name in allowlist}
+        catalog = [item for item in catalog if item["name"].lower() in allowed]
+    if blocklist:
+        blocked = {str(name).strip().lower() for name in blocklist}
+        catalog = [item for item in catalog if item["name"].lower() not in blocked]
     if not catalog:
         return []
 
@@ -193,7 +207,12 @@ def select_skills(
     tokens = {t for t in tokens if df.get(t, 0) <= common_cutoff}
     if not tokens:
         return []
-    scored: List[tuple[int, Dict[str, str]]] = []
+
+    def _weight(token: str) -> float:
+        """Nadir terim daha çok puan getirir (IDF); genel terimler neredeyse sıfır."""
+        return 1.0 + math.log(max(1.0, len(catalog) / max(1, df.get(token, 1))))
+
+    scored: List[tuple[float, Dict[str, str]]] = []
     for item in catalog:
         name_tokens = set(TOKEN_RE.findall(item["name"].lower()))
         desc_tokens = set(TOKEN_RE.findall(item["description"].lower()))
@@ -202,15 +221,17 @@ def select_skills(
         # Skill adında ayırt edici bir eşleşme, ya da açıklamada en az iki
         # ayırt edici eşleşme şart. Tek genel kelimeyle skill yüklenmez.
         if matched_name:
-            score = 3 + 2 * len(matched_name) + len(matched_desc)
+            score = 3.0 + 2.0 * sum(_weight(t) for t in matched_name) + sum(
+                _weight(t) for t in matched_desc
+            )
         elif len(matched_desc) >= 2:
-            score = len(matched_desc)
+            score = sum(_weight(t) for t in matched_desc)
         else:
             continue
         if role and role.lower() in desc_tokens:
-            score += 1
+            score += 1.0
         scored.append((score, item))
-    scored.sort(key=lambda pair: -pair[0])
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
 
     chosen: List[Dict[str, str]] = []
     used = 0

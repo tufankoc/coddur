@@ -10,3 +10,9 @@ skills:
     - "~/.gemini/skills-library"
     - "~/.gemini/config/skills"
     - "skills"
+  # Rol bazlı kilitleme. `role_allowlist` altında bir rol için liste verilirse
+  # o rolde YALNIZ bu skill'ler seçilebilir (boş/eksik rol = kısıt yok).
+  # Örn: { coder: ["frontend-developer", "tailwind-patterns"] }
+  role_allowlist: {}
+  # Her rolde asla yüklenmeyecek skill'ler (ör. yanlış tetiklenen bir playbook).
+  blocklist: []

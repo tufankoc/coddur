@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from coddur.app_runner import run_hint, start_app
+from coddur.assets import count_valid_images, validate_image, write_sidecar
 from coddur.config import CoddurConfig, DEFAULT_DATA_DIR, ModelProfile
 from coddur.directives import append_memory, ensure_directives, load_directives
 from coddur.direct_coder import NoFileBlocks, collect_workspace_files, direct_edit
@@ -310,8 +311,112 @@ def parse_plan_steps(plan_text: str, fallback_goal: str) -> List[str]:
     return [item["title"] for item in parse_commander_todos(plan_text, fallback_goal)]
 
 
+ROLE_ALIASES = {
+    "image": "illustrator", "images": "illustrator", "görsel": "illustrator",
+    "gorsel": "illustrator", "görseller": "illustrator", "portrait": "illustrator",
+    "portre": "illustrator", "asset": "illustrator", "assets": "illustrator",
+    "design": "illustrator", "designer": "illustrator", "art": "illustrator",
+    "research": "researcher", "araştırma": "researcher", "arastirma": "researcher",
+    "analysis": "researcher", "analiz": "researcher",
+    "developer": "coder", "dev": "coder", "engineer": "coder", "mühendis": "coder",
+    "kod": "coder", "kodlayıcı": "coder", "frontend": "coder", "backend": "coder",
+    "test": "tester", "qa": "tester", "testçi": "tester",
+    "review": "verifier", "reviewer": "verifier", "verify": "verifier",
+    "kabul": "verifier", "denetim": "verifier",
+    "fix": "fixer", "fixer": "fixer", "onarım": "fixer", "düzeltme": "fixer",
+}
+
+
+def _normalize_role(role: str) -> str:
+    """Lead'in yazdığı rol adını kanonik ajan rolüne çevirir (image → illustrator)."""
+    cleaned = (role or "").strip().lower().strip("[]*` ")
+    return ROLE_ALIASES.get(cleaned, cleaned or "coder")
+
+
+def _balanced_json(text: str, start: int) -> str:
+    """`start` konumundaki { veya [ için dengeli JSON parçasını çıkarır."""
+    opener = text[start]
+    closer = "]" if opener == "[" else "}"
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    return ""
+
+
+def _extract_json_todos(plan_text: str) -> List[Dict[str, str]]:
+    """Lead JSON döndürdüyse (array ya da {"todos": [...]}) şemayla ayrıştırır.
+
+    Küçük modeller biçimi sık bozduğu için JSON yalnız ilk denemedir; başarısız
+    olursa `parse_commander_todos` satır tabanlı biçime düşer.
+    """
+    text = plan_text or ""
+    candidates = [text]
+    candidates.extend(re.findall(r"```(?:json)?\s*(.+?)```", text, re.S))
+    for chunk in candidates:
+        for match in re.finditer(r"[\[{]", chunk):
+            raw = _balanced_json(chunk, match.start())
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            items = data.get("todos") if isinstance(data, dict) else data
+            if not isinstance(items, list):
+                continue
+            todos: List[Dict[str, str]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                title = str(
+                    item.get("title") or item.get("task") or item.get("todo") or ""
+                ).strip()
+                if len(title) < 4:
+                    continue
+                todos.append(
+                    {
+                        "assigned_to": _normalize_role(
+                            str(item.get("role") or item.get("assigned_to") or "coder")
+                        ),
+                        "title": title,
+                        "custom_prompt": str(
+                            item.get("prompt") or item.get("custom_prompt") or ""
+                        ).strip(),
+                    }
+                )
+            if todos:
+                return todos
+    return []
+
+
 def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, str]]:
-    """Baş Komutan çıktısından `[rol] başlık | PROMPT: özel talimat` formatında TODO listesi çıkarır."""
+    """Baş Komutan çıktısından TODO listesi çıkarır.
+
+    Önce JSON şeması denenir; olmazsa `[rol] başlık | PROMPT: ...` satır biçimi
+    ayrıştırılır. Rol adları kanonikleştirilir (image/portre → illustrator).
+    """
+    json_todos = _extract_json_todos(plan_text)
+    if json_todos:
+        return json_todos[:8]
+
     todos: List[Dict[str, str]] = []
     current_role = "coder"
     for line in plan_text.splitlines():
@@ -323,7 +428,7 @@ def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, 
             cleaned,
         )
         if header_only:
-            current_role = header_only.group(1).lower()
+            current_role = _normalize_role(header_only.group(1))
             continue
 
         m = re.match(
@@ -331,7 +436,7 @@ def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, 
             cleaned,
         )
         if m:
-            assigned = (m.group(1) or current_role).lower()
+            assigned = _normalize_role(m.group(1) or current_role)
             raw_body = m.group(2).strip().strip("*")
             if len(raw_body) < 6 or raw_body.startswith("```"):
                 continue
@@ -354,12 +459,29 @@ def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, 
     return todos[:8] if todos else [{"assigned_to": "coder", "title": fallback_goal, "custom_prompt": ""}]
 
 
-# Görsel üretimi gerektiren hedefleri tanıyan işaretler. Yalnız "görsel anket"
-# gibi ifadeler yetmez; gerçekten T2I/portre üretimi istenmeli.
-_IMAGE_GOAL_MARKERS = (
-    "illustrator", "t2i", "text-to-image", "text to image", "görsel üret",
-    "görsel üretim", "image generation", "generate image", "generate images",
-    "portre", "portrait", "fotoğraf üret", "photo generation",
+# Görsel üretimi gerektiren hedefleri tanıyan işaretler. Kural: "portre",
+# "görsel" gibi yalnız nesne adları yetmez — üretim niyeti açık olmalı.
+# Aksi halde "portrait orientation" (ekran yönü) gibi ifadeler ESP32/panel
+# projelerinde yanlışlıkla T2I TODO'su enjekte ettirir.
+_IMAGE_GENERATION_MARKERS = (
+    "illustrator", "text-to-image", "text to image", "t2i",
+    "image generation", "image generator", "generate image", "generate images",
+    "images generated", "generated images", "generate a portrait", "generate portraits",
+    "görsel üret", "gorsel uret", "görsel üretim", "gorsel uretim", "görsel oluştur",
+    "görselleri üret", "gorselleri uret", "görsel üretilecek", "fotoğraf üret",
+    "resim üret", "portre üret",
+)
+
+_IMAGE_NOUNS = (
+    "image", "images", "photo", "photos", "portrait", "portraits",
+    "görsel", "gorsel", "görseller", "resim", "portre", "fotoğraf", "fotograf",
+)
+_GENERATION_VERBS = (
+    "generate", "generated", "produce", "üret", "uret", "üretilecek", "oluştur", "olustur",
+)
+_IMAGE_COUNT_RE = re.compile(
+    r"\b(\d{1,2})\b[^.\n;]{0,24}?(?:" + "|".join(_IMAGE_NOUNS) + r")",
+    re.IGNORECASE,
 )
 
 _HAIR = [
@@ -392,59 +514,126 @@ _LIGHT = [
 
 
 def _goal_needs_local_images(goal: str) -> bool:
+    """Hedef gerçekten yerel T2I üretimi istiyor mu?
+
+    Üç yol: açık motor/ajan işareti ("illustrator", "t2i", "görsel üret"),
+    "images generated by ..." ifadesi, ya da sayı + görsel adı + üretim fiili.
+    Yalnız nesne adı ("portrait", "görsel") yeterli değildir; bu, panel/ESP32
+    gibi projelerde "portrait orientation" yüzünden yanlış tetiklenmeyi önler.
+    """
     lowered = (goal or "").lower()
-    return any(marker in lowered for marker in _IMAGE_GOAL_MARKERS)
+    if any(marker in lowered for marker in _IMAGE_GENERATION_MARKERS):
+        return True
+    has_count = bool(_IMAGE_COUNT_RE.search(lowered))
+    has_verb = any(verb in lowered for verb in _GENERATION_VERBS)
+    has_noun = any(noun in lowered for noun in _IMAGE_NOUNS)
+    return has_count and has_verb and has_noun
 
 
 def _extract_image_count(goal: str, default: int = 20) -> int:
+    """Hedefteki görsel sayısını çıkarır. "ideali/target N" ve "20-24" üst sınırı kazanır."""
     lowered = (goal or "").lower()
+
+    def _clamp(value: int) -> int:
+        return max(1, min(48, value))
+
     for pattern in (
+        r"(?:ideali|ideal|hedef|target)\s*[:\-]?\s*(\d{1,2})",
+        r"(\d{1,2})\s*[-–]\s*(\d{1,2})\s*(?:distinct|different|farklı|farkli|adet)?\s*"
+        r"(?:images|portraits|görsel|gorsel|portre|resim)",
         r"(?:en az|at least|minimum|min\.?)\s*(\d{1,2})",
+        r"(\d{1,2})\s*(?:distinct|different|farklı|farkli)?\s*"
+        r"(?:images|portraits|görsel|gorsel|portre|resim)",
         r"(\d{1,2})\s*\+",
-        r"(\d{1,2})\s*(?:farklı|distinct|different|adet)",
+        r"(\d{1,2})\s*(?:farklı|farkli|distinct|different|adet|tane)",
     ):
         match = re.search(pattern, lowered)
-        if match:
-            try:
-                return max(1, min(48, int(match.group(1))))
-            except ValueError:
-                continue
+        if not match:
+            continue
+        try:
+            return _clamp(int(match.groups()[-1]))
+        except (TypeError, ValueError):
+            continue
     return default
 
 
-def _build_portrait_prompts(count: int) -> List[str]:
-    """Yaş/cinsiyet/görünüm çeşitliliği olan, tamamen giyinik yetişkin portre promptları."""
-    prompts: List[str] = []
+def _build_portrait_specs(count: int) -> List[Dict[str, Any]]:
+    """Yaş/görünüm çeşitliliği olan, tamamen giyinik yetişkin portre spec'leri.
+
+    Her spec hem prompt'u hem de görselin gerçek niteliklerini taşır; üretim
+    anında `.json` sidecar'a yazılır, coder metadata'yı uydurmaz.
+    """
+    specs: List[Dict[str, Any]] = []
     for i in range(count):
         age = 22 + (i * 7) % 34  # 22..55, her zaman yetişkin
-        prompts.append(
+        hair = _HAIR[i % len(_HAIR)]
+        eyes = _EYES[i % len(_EYES)]
+        skin = _SKIN[i % len(_SKIN)]
+        face = _FACE[i % len(_FACE)]
+        body = _BODY[i % len(_BODY)]
+        outfit = _OUTFIT[i % len(_OUTFIT)]
+        makeup = _MAKEUP[i % len(_MAKEUP)]
+        pose = _POSE[i % len(_POSE)]
+        background = _BG[i % len(_BG)]
+        light = _LIGHT[i % len(_LIGHT)]
+        prompt = (
             f"professional fashion portrait photograph of a {age} year old adult woman, "
-            f"{_HAIR[i % len(_HAIR)]}, {_EYES[i % len(_EYES)]}, {_SKIN[i % len(_SKIN)]} skin, "
-            f"{_FACE[i % len(_FACE)]} face, {_BODY[i % len(_BODY)]} build, wearing {_OUTFIT[i % len(_OUTFIT)]}, "
-            f"{_MAKEUP[i % len(_MAKEUP)]} makeup, {_POSE[i % len(_POSE)]}, {_BG[i % len(_BG)]} background, "
-            f"{_LIGHT[i % len(_LIGHT)]}, fully clothed, elegant and attractive, photorealistic, "
+            f"{hair}, {eyes}, {skin} skin, "
+            f"{face} face, {body} build, wearing {outfit}, "
+            f"{makeup} makeup, {pose}, {background} background, "
+            f"{light}, fully clothed, elegant and attractive, photorealistic, "
             "85mm lens, high detail, no text, no watermark"
         )
-    return prompts
+        specs.append(
+            {
+                "prompt": prompt,
+                "attributes": {
+                    "age": age,
+                    "adult": True,
+                    "gender": "female",
+                    "hair": hair,
+                    "eyes": eyes,
+                    "skin": skin,
+                    "face": face,
+                    "body": body,
+                    "outfit": outfit,
+                    "makeup": makeup,
+                    "pose": pose,
+                    "background": background,
+                    "lighting": light,
+                    "fully_clothed": True,
+                },
+            }
+        )
+    return specs
+
+
+def _build_portrait_prompts(count: int) -> List[str]:
+    """Geriye dönük uyumluluk: yalnız prompt metinlerini döndürür."""
+    return [spec["prompt"] for spec in _build_portrait_specs(count)]
 
 
 def ensure_illustrator_todos(
-    todos: List[Dict[str, str]], goal: str
+    todos: List[Dict[str, str]], goal: str, existing_images: int = 0
 ) -> List[Dict[str, str]]:
-    """Görsel gerektiren projede lead illustrator atamadıysa portre TODO'ları ekler.
+    """Görsel gerektiren projede eksik görseller için illustrator TODO'ları ekler.
 
     Modelin (özellikle küçük yerel modellerin) "önce illustrator" talimatını
     atlaması yaygın; bu durumda coder sahte/placeholder görsel üretmeye çalışıyor.
     Gerçek T2I motoru için TODO'ları motor tarafında garanti ediyoruz.
+
+    `existing_images` workspace'te zaten üretilmiş geçerli görsel sayısıdır:
+    yalnız eksik kadar üretim istenir, her turda 20 görsel yeniden üretilmez.
     """
     if not todos:
         return todos
-    if any(str(t.get("assigned_to", "")).lower() == "illustrator" for t in todos):
-        return todos
     if not _goal_needs_local_images(goal):
+        return todos
+    if any(str(t.get("assigned_to", "")).lower() == "illustrator" for t in todos):
         return todos
 
     count = _extract_image_count(goal)
+    missing = max(0, count - max(0, existing_images))
 
     def _is_generation_todo(title: str) -> bool:
         lowered = (title or "").strip().lower()
@@ -459,6 +648,8 @@ def ensure_illustrator_todos(
             )
         )
 
+    # Coder'a bırakılan "görsel üret" TODO'ları her durumda elenir: sahte çıktı
+    # üretmesindense TODO hiç atanmasın (görseller zaten varsa referans verilir).
     filtered = [
         t
         for t in todos
@@ -467,16 +658,19 @@ def ensure_illustrator_todos(
             and _is_generation_todo(str(t.get("title", "")))
         )
     ]
+    if missing == 0:
+        return filtered
 
-    prompts = _build_portrait_prompts(count)
+    specs = _build_portrait_specs(missing)
     injected: List[Dict[str, str]] = []
-    for offset in range(0, len(prompts), 6):
-        chunk = prompts[offset : offset + 6]
+    for offset in range(0, len(specs), 6):
+        chunk = specs[offset : offset + 6]
         injected.append(
             {
                 "assigned_to": "illustrator",
                 "title": f"Portre seti {offset // 6 + 1} ({len(chunk)} görsel)",
-                "custom_prompt": "\n".join(chunk),
+                # Her satır bir JSON spec: prompt + gerçek nitelikler (sidecar'a yazılır).
+                "custom_prompt": "\n".join(json.dumps(spec, ensure_ascii=False) for spec in chunk),
             }
         )
     return injected + filtered
@@ -1024,6 +1218,43 @@ class PipelineEngine:
         )
         return "uncensored" if any(m in lowered for m in markers) else "normal"
 
+    @staticmethod
+    def _parse_asset_specs(title: str, custom_prompt: str) -> List[Dict[str, Any]]:
+        """TODO'dan görsel spec'lerini çıkarır.
+
+        İki biçim desteklenir: düz metin promptları (satır / `||` / `;;`) ve satır
+        başına JSON spec (`{"prompt": "...", "attributes": {...}}`). JSON spec'ler
+        nitelikleri taşır; üretim anında `.json` sidecar'a yazılıp coder'a verilir.
+        """
+        raw = (custom_prompt or "").strip()
+        specs: List[Dict[str, Any]] = []
+        plain_lines: List[str] = []
+        for line in raw.splitlines():
+            cleaned = line.strip().lstrip("-*• ").strip()
+            if not cleaned:
+                continue
+            if cleaned.startswith("{"):
+                try:
+                    obj = json.loads(cleaned)
+                except (json.JSONDecodeError, ValueError):
+                    obj = None
+                if isinstance(obj, dict) and str(obj.get("prompt") or "").strip():
+                    attributes = obj.get("attributes")
+                    specs.append(
+                        {
+                            "prompt": str(obj["prompt"]).strip(),
+                            "attributes": attributes if isinstance(attributes, dict) else {},
+                        }
+                    )
+                    continue
+            plain_lines.append(cleaned)
+        if plain_lines:
+            for prompt in PipelineEngine._split_image_prompts(title, "\n".join(plain_lines)):
+                specs.append({"prompt": prompt, "attributes": {}})
+        if not specs and title.strip():
+            specs.append({"prompt": title.strip(), "attributes": {}})
+        return specs
+
     async def _run_image_step(
         self,
         task_id: str,
@@ -1035,13 +1266,14 @@ class PipelineEngine:
         """[illustrator] TODO'sunu yerel T2I motoruyla çalıştırır (çoklu görsel desteği)."""
         title = str(step.get("title") or "")
         custom = str(step.get("custom_prompt") or "")
-        prompts = self._split_image_prompts(title, custom)[:6]
+        specs = self._parse_asset_specs(title, custom)[:6]
         mode = self._image_mode_for(f"{title}\n{custom}")
         out_dir = workspace / "assets" / "generated"
         produced: List[str] = []
 
-        await self._log(task_id, f"[illustrator] {len(prompts)} görsel isteniyor (mod: {mode})...", on_log)
-        for i, prompt in enumerate(prompts, 1):
+        await self._log(task_id, f"[illustrator] {len(specs)} görsel isteniyor (mod: {mode})...", on_log)
+        for i, spec in enumerate(specs, 1):
+            prompt = str(spec.get("prompt") or "")
             try:
                 result = await asyncio.to_thread(
                     generate_image,
@@ -1055,16 +1287,42 @@ class PipelineEngine:
                     None,
                 )
             except Exception as exc:
-                await self._log(task_id, f"[illustrator] {i}/{len(prompts)} üretilemedi: {exc}", on_log)
+                await self._log(task_id, f"[illustrator] {i}/{len(specs)} üretilemedi: {exc}", on_log)
                 continue
+
+            path = Path(str(result.get("path") or ""))
+            ok, reason = validate_image(path, min_width=128, min_height=128, min_bytes=2048)
+            if not ok:
+                await self._log(
+                    task_id,
+                    f"[illustrator] {i}/{len(specs)} geçersiz çıktı ({reason}): {path.name or '?'}",
+                    on_log,
+                )
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                continue
+
+            sidecar = write_sidecar(
+                path,
+                prompt=prompt,
+                model=str(result.get("model") or ""),
+                mode=mode,
+                attributes=spec.get("attributes") or {},
+                task_id=task_id,
+                todo=title,
+                root=workspace,
+            )
             try:
-                rel = str(Path(result["path"]).resolve().relative_to(workspace.resolve()))
+                rel = str(path.resolve().relative_to(workspace.resolve()))
             except ValueError:
-                rel = str(result["path"])
+                rel = str(path)
             produced.append(rel)
             await self._log(
                 task_id,
-                f"[illustrator] {i}/{len(prompts)} üretildi ({result.get('model')} • {mode}): {rel}",
+                f"[illustrator] {i}/{len(specs)} üretildi ({result.get('model')} • {mode}): {rel}"
+                + (f" (+{sidecar.name})" if sidecar else ""),
                 on_log,
             )
 
@@ -1491,12 +1749,16 @@ class PipelineEngine:
             cfg = load_skills_config()
             if not cfg.get("enabled", True):
                 return ""
+            allow_by_role = cfg.get("role_allowlist") or {}
+            allowlist = allow_by_role.get(role) if isinstance(allow_by_role, dict) else None
             picked = select_skills(
                 query,
                 role=role,
                 limit=int(cfg.get("max_skills_per_step", 2)),
                 max_chars=int(cfg.get("max_chars", 3500)),
                 dirs=cfg.get("dirs"),
+                allowlist=allowlist if isinstance(allowlist, list) else None,
+                blocklist=cfg.get("blocklist") if isinstance(cfg.get("blocklist"), list) else None,
             )
         except Exception as exc:
             await self._log(task_id, f"[skills] yüklenemedi: {exc}", on_log)
@@ -2016,7 +2278,9 @@ class PipelineEngine:
                         todos = []
                     else:
                         todos = parse_commander_todos(plan_text, working_goal)
-                        todos = ensure_illustrator_todos(todos, working_goal)
+                        todos = ensure_illustrator_todos(
+                            todos, working_goal, count_valid_images(run_dir)
+                        )
 
                 start_idx = len(master_todos) + 1
                 cycle_steps: List[Dict[str, object]] = [
@@ -2071,11 +2335,18 @@ class PipelineEngine:
                         assets_block = (
                             "\n\nGENERATED MEDIA ASSETS (relative paths you can reference in the project):\n"
                             + "\n".join(f"- {a}" for a in generated_assets[-12:])
+                            + "\nEach asset has a sibling `.json` sidecar (same name, .json) with the exact "
+                            "generation spec: prompt, model, width/height, and attributes (age, hair, eyes, "
+                            "skin, face, body, outfit, makeup, pose, background, lighting). Read the sidecar "
+                            "to build metadata — never invent attributes or re-generate assets yourself."
                             if generated_assets
                             else ""
                         )
+                        skill_query = f"{step['title']} {tailored}".strip()
+                        if len(skill_query) < 16:
+                            skill_query = f"{skill_query} {working_goal}".strip()
                         skills_block = await self._skills_for(
-                            task_id, f"{step['title']} {tailored} {working_goal}", role_name, on_log
+                            task_id, skill_query, role_name, on_log
                         )
                         instruction = (
                             f"Cycle {cycle} — Main Goal: {working_goal}\n"
