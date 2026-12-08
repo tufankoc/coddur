@@ -7,6 +7,7 @@ yalnız ilgili 1-2 SKILL.md gövdesi yüklenir (progressive disclosure).
 """
 
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -33,8 +34,47 @@ GENERIC_TOKENS = {
     "instance", "capture", "explain", "compare", "versions", "architecture",
 }
 
+# Bağlaç/ilgeç ve dolgu sözcükleri. Bunlar sayılırsa "and/for/with" içeren her
+# skill eşleşir; 2.000+ skill kataloğunda sıralama rastgeleleşir.
+STOPWORDS = {
+    "and", "the", "for", "with", "from", "this", "that", "these", "those",
+    "into", "onto", "over", "under", "about", "after", "before", "between",
+    "during", "through", "without", "within", "across", "along", "around",
+    "because", "while", "when", "where", "which", "who", "whom", "whose",
+    "what", "why", "how", "all", "any", "both", "each", "every", "few",
+    "more", "most", "other", "some", "such", "only", "own", "same", "than",
+    "too", "very", "can", "will", "just", "should", "now", "also", "not",
+    "but", "are", "was", "were", "been", "being", "have", "has", "had",
+    "does", "did", "doing", "one", "two", "three", "first", "second",
+    "next", "last", "old", "good", "best", "better", "like", "make", "made",
+    "get", "got", "set", "put", "take", "taken", "give", "given", "see",
+    "seen", "find", "found", "run", "runs", "works", "need", "needs",
+    "want", "wants", "may", "might", "must", "shall", "would", "could",
+    "its", "their", "them", "they", "you", "your", "our", "ours", "his",
+    "her", "hers", "him", "she", "we", "me", "my", "mine", "via", "etc",
+    # Türkçe dolgu sözcükleri
+    "ve", "ile", "için", "bir", "çok", "daha", "gibi", "olarak", "olan",
+    "var", "yok", "her", "hem", "ama", "fakat", "veya", "ancak", "göre",
+    "kadar", "sonra", "önce", "üzere", "şey", "tüm", "bütün",
+}
+
 # Katalog süreç boyunca bir kez taranır (2.000+ klasör her adımda taranmasın).
 _CATALOG_CACHE: Dict[str, List[Dict[str, str]]] = {}
+_TOKEN_DF_CACHE: Dict[int, Counter] = {}
+
+
+def _token_document_frequency(catalog: List[Dict[str, str]]) -> Counter:
+    """Her terimin kaç skill'de geçtiğini sayar (nadir terimler ayırt edicidir)."""
+    key = id(catalog)
+    cached = _TOKEN_DF_CACHE.get(key)
+    if cached is not None:
+        return cached
+    df: Counter = Counter()
+    for item in catalog:
+        tokens = set(TOKEN_RE.findall(f"{item['name']} {item['description']}".lower()))
+        df.update(tokens)
+    _TOKEN_DF_CACHE[key] = df
+    return df
 
 
 def load_skills_config(path: Optional[Path] = None) -> Dict:
@@ -143,24 +183,33 @@ def select_skills(
     if not catalog:
         return []
 
-    tokens = set(TOKEN_RE.findall(f"{query} {role}".lower())) - GENERIC_TOKENS
+    raw_tokens = set(TOKEN_RE.findall(f"{query} {role}".lower()))
+    tokens = raw_tokens - GENERIC_TOKENS - STOPWORDS
+    if not tokens:
+        return []
+    # Kataloğun %5'inden fazlasında geçen terimler ayırt edici değildir.
+    df = _token_document_frequency(catalog)
+    common_cutoff = max(20, int(len(catalog) * 0.05))
+    tokens = {t for t in tokens if df.get(t, 0) <= common_cutoff}
     if not tokens:
         return []
     scored: List[tuple[int, Dict[str, str]]] = []
     for item in catalog:
         name_tokens = set(TOKEN_RE.findall(item["name"].lower()))
         desc_tokens = set(TOKEN_RE.findall(item["description"].lower()))
-        matched = tokens & (name_tokens | desc_tokens)
-        if not matched:
+        matched_name = tokens & name_tokens
+        matched_desc = tokens & desc_tokens
+        # Skill adında ayırt edici bir eşleşme, ya da açıklamada en az iki
+        # ayırt edici eşleşme şart. Tek genel kelimeyle skill yüklenmez.
+        if matched_name:
+            score = 3 + 2 * len(matched_name) + len(matched_desc)
+        elif len(matched_desc) >= 2:
+            score = len(matched_desc)
+        else:
             continue
-        # Ayırt edici terimler eşleşsin; skill adındaki eşleşme iki kat ağırlıklı
-        # (ör. "tailwind" → tailwind-patterns), genel kelimeler sayılmaz.
-        score = len(matched) + 2 * len(tokens & name_tokens)
         if role and role.lower() in desc_tokens:
             score += 1
-        # En az iki anlamlı örtüşme olmadan rastgele skill yükleme.
-        if score >= 2:
-            scored.append((score, item))
+        scored.append((score, item))
     scored.sort(key=lambda pair: -pair[0])
 
     chosen: List[Dict[str, str]] = []

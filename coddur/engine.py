@@ -354,6 +354,134 @@ def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, 
     return todos[:8] if todos else [{"assigned_to": "coder", "title": fallback_goal, "custom_prompt": ""}]
 
 
+# Görsel üretimi gerektiren hedefleri tanıyan işaretler. Yalnız "görsel anket"
+# gibi ifadeler yetmez; gerçekten T2I/portre üretimi istenmeli.
+_IMAGE_GOAL_MARKERS = (
+    "illustrator", "t2i", "text-to-image", "text to image", "görsel üret",
+    "görsel üretim", "image generation", "generate image", "generate images",
+    "portre", "portrait", "fotoğraf üret", "photo generation",
+)
+
+_HAIR = [
+    "long chestnut brown hair", "shoulder-length blonde hair", "short black hair",
+    "auburn wavy hair", "dark curly hair", "straight light brown hair",
+    "a sleek black bob", "honey blonde waves",
+]
+_EYES = ["hazel eyes", "blue eyes", "dark brown eyes", "green eyes", "gray eyes", "amber eyes"]
+_SKIN = ["fair", "light olive", "medium", "tan", "deep brown", "golden"]
+_FACE = ["oval", "heart-shaped", "round", "square", "diamond-shaped", "long"]
+_BODY = ["slim", "athletic", "curvy", "petite", "tall", "average"]
+_OUTFIT = [
+    "a tailored beige blazer", "a summer floral dress", "a black turtleneck and trousers",
+    "a denim jacket and white tee", "an elegant evening gown", "a knit sweater and jeans",
+    "a white button-down shirt", "a leather jacket and midi skirt",
+]
+_MAKEUP = ["natural", "soft glam", "minimal", "dewy", "classic red lip", "smoky eye"]
+_POSE = [
+    "standing confidently", "smiling at the camera", "looking over her shoulder",
+    "sitting on a stool", "walking outdoors", "leaning against a wall",
+]
+_BG = [
+    "a bright studio", "a city street", "a sunlit park", "a minimalist gray wall",
+    "a cafe interior", "a rooftop at golden hour",
+]
+_LIGHT = [
+    "soft key light", "warm golden-hour light", "cool window light",
+    "dramatic side light", "even beauty-dish light", "natural daylight",
+]
+
+
+def _goal_needs_local_images(goal: str) -> bool:
+    lowered = (goal or "").lower()
+    return any(marker in lowered for marker in _IMAGE_GOAL_MARKERS)
+
+
+def _extract_image_count(goal: str, default: int = 20) -> int:
+    lowered = (goal or "").lower()
+    for pattern in (
+        r"(?:en az|at least|minimum|min\.?)\s*(\d{1,2})",
+        r"(\d{1,2})\s*\+",
+        r"(\d{1,2})\s*(?:farklı|distinct|different|adet)",
+    ):
+        match = re.search(pattern, lowered)
+        if match:
+            try:
+                return max(1, min(48, int(match.group(1))))
+            except ValueError:
+                continue
+    return default
+
+
+def _build_portrait_prompts(count: int) -> List[str]:
+    """Yaş/cinsiyet/görünüm çeşitliliği olan, tamamen giyinik yetişkin portre promptları."""
+    prompts: List[str] = []
+    for i in range(count):
+        age = 22 + (i * 7) % 34  # 22..55, her zaman yetişkin
+        prompts.append(
+            f"professional fashion portrait photograph of a {age} year old adult woman, "
+            f"{_HAIR[i % len(_HAIR)]}, {_EYES[i % len(_EYES)]}, {_SKIN[i % len(_SKIN)]} skin, "
+            f"{_FACE[i % len(_FACE)]} face, {_BODY[i % len(_BODY)]} build, wearing {_OUTFIT[i % len(_OUTFIT)]}, "
+            f"{_MAKEUP[i % len(_MAKEUP)]} makeup, {_POSE[i % len(_POSE)]}, {_BG[i % len(_BG)]} background, "
+            f"{_LIGHT[i % len(_LIGHT)]}, fully clothed, elegant and attractive, photorealistic, "
+            "85mm lens, high detail, no text, no watermark"
+        )
+    return prompts
+
+
+def ensure_illustrator_todos(
+    todos: List[Dict[str, str]], goal: str
+) -> List[Dict[str, str]]:
+    """Görsel gerektiren projede lead illustrator atamadıysa portre TODO'ları ekler.
+
+    Modelin (özellikle küçük yerel modellerin) "önce illustrator" talimatını
+    atlaması yaygın; bu durumda coder sahte/placeholder görsel üretmeye çalışıyor.
+    Gerçek T2I motoru için TODO'ları motor tarafında garanti ediyoruz.
+    """
+    if not todos:
+        return todos
+    if any(str(t.get("assigned_to", "")).lower() == "illustrator" for t in todos):
+        return todos
+    if not _goal_needs_local_images(goal):
+        return todos
+
+    count = _extract_image_count(goal)
+
+    def _is_generation_todo(title: str) -> bool:
+        lowered = (title or "").strip().lower()
+        if lowered.startswith(("image", "images", "görsel", "gorsel", "portre", "portrait", "asset")):
+            return True
+        if "distinct female portraits" in lowered or "20-24 distinct" in lowered:
+            return True
+        return bool(
+            re.search(
+                r"^(generate|create|produce)\b.*\b(images?|portraits?|assets?|görsel|portre)",
+                lowered,
+            )
+        )
+
+    filtered = [
+        t
+        for t in todos
+        if not (
+            str(t.get("assigned_to", "")).lower() == "coder"
+            and _is_generation_todo(str(t.get("title", "")))
+        )
+    ]
+
+    prompts = _build_portrait_prompts(count)
+    injected: List[Dict[str, str]] = []
+    for offset in range(0, len(prompts), 6):
+        chunk = prompts[offset : offset + 6]
+        injected.append(
+            {
+                "assigned_to": "illustrator",
+                "title": f"Portre seti {offset // 6 + 1} ({len(chunk)} görsel)",
+                "custom_prompt": "\n".join(chunk),
+            }
+        )
+    return injected + filtered
+
+
 def group_todos_by_model(
     todos: List[Dict[str, object]],
     by_role: Dict[str, AgentStage],
@@ -1888,6 +2016,7 @@ class PipelineEngine:
                         todos = []
                     else:
                         todos = parse_commander_todos(plan_text, working_goal)
+                        todos = ensure_illustrator_todos(todos, working_goal)
 
                 start_idx = len(master_todos) + 1
                 cycle_steps: List[Dict[str, object]] = [
