@@ -81,12 +81,13 @@ def sync_from_github(
             message=f"Zaten güncel ({old_rev}).",
         )
 
-    # Yerelde kaydedilmemiş değişiklik varsa kaybolmaması için otomatik stash al
-    dirty = _run_git(["status", "--porcelain"], cwd=repo_dir, timeout=5)
+    # Yerelde kaydedilmemiş tracked değişiklik varsa kaybolmaması için otomatik stash al
+    # (-u kullanılmaz: tools/ gibi büyük untracked klasörleri silip açılışı dondurmasın)
+    dirty = _run_git(["status", "--porcelain", "-uno"], cwd=repo_dir, timeout=5)
     if dirty.returncode == 0 and dirty.stdout.strip():
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         _run_git(
-            ["stash", "push", "-u", "-m", f"coddur-auto-stash-{stamp}"],
+            ["stash", "push", "-m", f"coddur-auto-stash-{stamp}"],
             cwd=repo_dir,
             timeout=10,
         )

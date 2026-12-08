@@ -24,8 +24,8 @@ where git >nul 2>&1
 if not errorlevel 1 (
     git fetch origin main >nul 2>&1
     if not errorlevel 1 (
-        git status --porcelain | findstr . >nul 2>&1
-        if not errorlevel 1 git stash push -u -m "coddur-auto-stash" >nul 2>&1
+        git status --porcelain -uno | findstr . >nul 2>&1
+        if not errorlevel 1 git stash push -m "coddur-auto-stash" >nul 2>&1
         git reset --hard origin/main >nul 2>&1
         echo [coddur] Guncel surum hazir:
         git log -1 --oneline
@@ -43,8 +43,5 @@ if exist "%USERPROFILE%\.lmstudio\bin\lms.exe" (
     call "%USERPROFILE%\.lmstudio\bin\lms.exe" server start >nul 2>&1
 )
 
-%RUN_CMD%
-
-echo.
-echo [coddur] Sunucu kapandi.
-pause
+if not exist "data" mkdir "data"
+%RUN_CMD% >> "data\coddur.log" 2>&1

@@ -4,8 +4,8 @@ cd "$(dirname "$0")/.."
 
 echo "[coddur] GitHub güncel sürüm kontrol ediliyor..."
 if git fetch origin main >/dev/null 2>&1; then
-  if [ -n "$(git status --porcelain)" ]; then
-    git stash push -u -m "coddur-auto-stash-$(date +%Y%m%d-%H%M%S)" >/dev/null 2>&1 || true
+  if [ -n "$(git status --porcelain -uno)" ]; then
+    git stash push -m "coddur-auto-stash-$(date +%Y%m%d-%H%M%S)" >/dev/null 2>&1 || true
   fi
   git reset --hard origin/main >/dev/null 2>&1
   echo "[coddur] Güncel sürüm hazır: $(git log -1 --oneline)"

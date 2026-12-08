@@ -49,8 +49,8 @@ where git >nul 2>&1
 if not errorlevel 1 (
     git fetch origin main >nul 2>&1
     if not errorlevel 1 (
-        git status --porcelain | findstr . >nul 2>&1
-        if not errorlevel 1 git stash push -u -m "coddur-auto-stash" >nul 2>&1
+        git status --porcelain -uno | findstr . >nul 2>&1
+        if not errorlevel 1 git stash push -m "coddur-auto-stash" >nul 2>&1
         git reset --hard origin/main >nul 2>&1
         for /f "delims=" %%i in ('git log -1 --oneline') do echo       Guncel surum: %%i
         where uv >nul 2>&1
