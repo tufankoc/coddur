@@ -353,6 +353,22 @@ def _kill_tree(pid: int, proc: Optional[asyncio.subprocess.Process] = None) -> N
         pass
 
 
+def run_hint(workspace: Path) -> str:
+    """Otomatik başlatılamayan projeler (mobil vb.) için elle çalıştırma önerisi."""
+    workspace = workspace.expanduser().resolve()
+    if (workspace / "pubspec.yaml").exists():
+        return "Flutter: `flutter run` (cihaz/emülatör) veya `flutter run -d chrome`."
+    if (
+        (workspace / "gradlew.bat").exists()
+        or (workspace / "gradlew").exists()
+        or (workspace / "build.gradle").exists()
+    ):
+        return "Android: emülatör/cihaz bağlayın, sonra `gradlew installDebug` (Windows: `gradlew.bat installDebug`)."
+    if list(workspace.glob("*.xcodeproj")) or list(workspace.glob("*.xcworkspace")):
+        return "iOS: Xcode + simülatör gerekir: `xcodebuild -scheme <şema> -destination 'platform=iOS Simulator' build`."
+    return ""
+
+
 async def stop_app(workspace: Path) -> Dict[str, Any]:
     workspace = workspace.expanduser().resolve()
     key = str(workspace)

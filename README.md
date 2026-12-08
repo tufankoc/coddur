@@ -10,6 +10,8 @@ RTX 5060 (8 GB VRAM) + LM Studio + NVIDIA NIM ücretsiz bulut + Aider tabanlı h
   - **Aider** (yerel LM Studio): Architect/Editor modu, `--auto-test`, otomatik git commit.
   - **Doğrudan API** (bulut): Aider/litellm katmanı olmadan sağlayıcının sohbet uç noktasından tam dosya içerikleri alınır ve çalışma dizinine yazılır. NVIDIA NIM için varsayılan moddur.
 - **Sağlayıcılar:** `lmstudio` (yerel, internetsiz), `nvidia` (NVIDIA NIM ücretsiz katman, OpenAI uyumlu), `openai_compatible` (harici). Her aşama için birincil + yedek sağlayıcı/model tanımlanabilir.
+- **Güncel Yazılım Bilgisi (MCP):** `config/mcp_servers.yaml` içindeki MCP sunucuları (varsayılan: Context7) ajanlara güncel kütüphane dokümanlarını verir; projedeki kütüphaneler otomatik algılanıp görev başında sorgulanır ve `.coddur/LIVE_DOCS.md` dosyasına yazılır. Node/`npx` yoksa sessizce atlanır, zincir durmaz. `GET /api/docs?library=fastapi&topic=dependencies` ile elle de denenebilir.
+- **Çoklu Platform Testi:** Test komutu projeye göre otomatik seçilir: npm, pytest, cargo, go, flutter, swift, gradle/Android, maven, dotnet, cmake, ruby, composer, mix. Mobil projelerde otomatik başlatma yerine çalıştırma talimatı raporlanır.
 - **Kontrol Paneli (FastAPI + PWA):** `0.0.0.0:8420` portunda çalışır. Proje gerekliliklerini girip tek tıkla otonom zinciri başlatabilirsiniz.
 - **Depolama:** Yerel SQLite (`data/coddur.db`). API anahtarları `data/secrets.json` (0600) içinde tutulur, git'e girmez.
 

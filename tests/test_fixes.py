@@ -582,3 +582,52 @@ def test_server_file_tree_and_preview_endpoints(tmp_path: Path, monkeypatch: pyt
 
         traversal = client.get(f"/api/tasks/{task['id']}/files", params={"path": "../outside.txt"})
         assert traversal.status_code in (400, 404)
+
+
+def test_library_hints_prefers_goal_and_filters_types(tmp_path: Path) -> None:
+    from coddur.engine import library_hints
+
+    (tmp_path / "package.json").write_text(
+        json.dumps({"dependencies": {"react": "^19", "@types/react": "^19", "vite": "^5"}}),
+        encoding="utf-8",
+    )
+    hints = library_hints(tmp_path, "React ile sayfa yap")
+    assert hints[0] == "react"
+    assert "vite" in hints
+    assert not any("types" in hint for hint in hints)
+
+
+def test_mcp_context7_config_and_disabled_gather(monkeypatch: pytest.MonkeyPatch) -> None:
+    from coddur import mcp_client
+
+    servers = mcp_client.load_mcp_servers()
+    assert "context7" in servers
+    assert servers["context7"].get("command")
+
+    # Kapalı sunucu için süreç başlatılmaz ve boş döner (zincir doküman yüzünden durmaz).
+    monkeypatch.setattr(mcp_client, "load_mcp_servers", lambda: {"context7": {"enabled": False}})
+    assert asyncio.run(mcp_client.gather_library_docs([("react", "hooks")])) == ""
+
+
+def test_detect_test_command_multi_platform(tmp_path: Path) -> None:
+    from coddur.engine import detect_test_command
+
+    cases = [
+        ("pubspec.yaml", "name: x\n", "flutter test"),
+        ("Package.swift", "// swift\n", "swift test"),
+        ("go.mod", "module x\n", "go test ./..."),
+        ("Cargo.toml", "[package]\n", "cargo test"),
+        ("mix.exs", "defmodule X do\n", "mix test"),
+    ]
+    for i, (fname, content, expected) in enumerate(cases):
+        project = tmp_path / f"p{i}"
+        project.mkdir()
+        (project / fname).write_text(content, encoding="utf-8")
+        assert detect_test_command(project) == expected, fname
+
+
+def test_app_run_hint_for_mobile(tmp_path: Path) -> None:
+    from coddur.app_runner import run_hint
+
+    (tmp_path / "pubspec.yaml").write_text("name: x\n", encoding="utf-8")
+    assert "flutter run" in run_hint(tmp_path)

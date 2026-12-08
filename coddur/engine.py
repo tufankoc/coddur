@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -10,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from coddur.app_runner import start_app
+from coddur.app_runner import run_hint, start_app
 from coddur.config import CoddurConfig, DEFAULT_DATA_DIR, ModelProfile
 from coddur.direct_coder import NoFileBlocks, collect_workspace_files, direct_edit
 from coddur.guards import RepetitionGuard, review_workspace_diff
@@ -85,6 +86,83 @@ def workspace_tree(workspace: Path, max_entries: int = 80, max_depth: int = 3) -
     return "\n".join(lines) or "(boş klasör)"
 
 
+_KNOWN_LIBRARIES = {
+    "react": "react",
+    "next.js": "next.js",
+    "nextjs": "next.js",
+    "vue": "vue",
+    "svelte": "svelte",
+    "angular": "angular",
+    "vite": "vite",
+    "tailwind": "tailwindcss",
+    "three.js": "three.js",
+    "threejs": "three.js",
+    "express": "express",
+    "nestjs": "nestjs",
+    "prisma": "prisma",
+    "supabase": "supabase",
+    "fastapi": "fastapi",
+    "django": "django",
+    "flask": "flask",
+    "pandas": "pandas",
+    "numpy": "numpy",
+    "pytorch": "pytorch",
+    "flutter": "flutter",
+    "swiftui": "swiftui",
+    "kotlin": "kotlin",
+    "jetpack compose": "jetpack compose",
+    "laravel": "laravel",
+    "spring": "spring boot",
+    "rails": "ruby on rails",
+}
+
+
+def library_hints(workspace: Path, goal: str, limit: int = 3) -> List[str]:
+    """Proje bağımlılıklarından ve hedeften, dokümanı sorgulanacak kütüphaneleri seçer."""
+    goal_names: List[str] = []
+    lowered = (goal or "").lower()
+    for key, canonical in _KNOWN_LIBRARIES.items():
+        if key in lowered:
+            goal_names.append(canonical)
+
+    dep_names: List[str] = []
+    pkg = workspace / "package.json"
+    if pkg.exists():
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8", errors="replace")) or {}
+            for section in ("dependencies", "devDependencies"):
+                for name in (data.get(section) or {}):
+                    if str(name).startswith("@types/"):
+                        continue
+                    dep_names.append(str(name).split("/")[-1] if str(name).startswith("@") else str(name))
+        except Exception:
+            pass
+
+    pyproj = workspace / "pyproject.toml"
+    if pyproj.exists():
+        text = pyproj.read_text(encoding="utf-8", errors="replace")
+        dep_names.extend(m.group(1) for m in re.finditer(r'"([A-Za-z0-9_.\-]+)\s*[><=~!]', text))
+
+    pubspec = workspace / "pubspec.yaml"
+    if pubspec.exists():
+        text = pubspec.read_text(encoding="utf-8", errors="replace")
+        dep_names.extend(m.group(1) for m in re.finditer(r"^\s{2}([a-z_0-9]+):", text, re.M))
+
+    cleaned: List[str] = []
+    seen: set[str] = set()
+    for name in [*goal_names, *dep_names]:
+        name = str(name).strip()
+        if not name or name.lower() in ("python", "setuptools", "wheel", "pip"):
+            continue
+        if name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        cleaned.append(name)
+        if len(cleaned) >= limit:
+            break
+    return cleaned
+
+
 def detect_test_command(workspace: Path) -> str:
     """Proje dosyalarına bakarak uygun test/build komutunu otomatik belirler."""
     pkg = workspace / "package.json"
@@ -105,6 +183,29 @@ def detect_test_command(workspace: Path) -> str:
         return "cargo test"
     if (workspace / "go.mod").exists():
         return "go test ./..."
+    if (workspace / "pubspec.yaml").exists():
+        return "flutter test"
+    if (workspace / "Package.swift").exists():
+        return "swift test"
+    if (workspace / "mix.exs").exists():
+        return "mix test"
+    if (workspace / "Gemfile").exists():
+        return "bundle exec rspec" if (workspace / "spec").exists() else "bundle exec rake test"
+    if (workspace / "composer.json").exists():
+        return "composer test"
+    if (workspace / "pom.xml").exists():
+        return "mvn -q test"
+    if list(workspace.glob("*.sln")) or list(workspace.glob("*.csproj")):
+        return "dotnet test"
+    if (workspace / "CMakeLists.txt").exists():
+        return "cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure"
+    gradlew = workspace / ("gradlew.bat" if os.name == "nt" else "gradlew")
+    if gradlew.exists() or (workspace / "build.gradle").exists() or (workspace / "build.gradle.kts").exists():
+        if gradlew.exists():
+            return f"{gradlew.name} test"
+        return "gradle test"
+    if (workspace / "Makefile").exists() and (workspace / "tests").exists():
+        return "make test"
     return ""
 
 
@@ -928,6 +1029,49 @@ class PipelineEngine:
             await self._log(task_id, f"[translator] Çeviri atlandı ({exc}); orijinal hedef kullanılıyor.", on_log)
         return goal
 
+    async def _gather_live_docs(
+        self,
+        task_id: str,
+        workspace: Path,
+        goal: str,
+        on_log: Optional[LogCallback],
+    ) -> str:
+        """Projede kullanılan kütüphaneler için MCP (Context7) üzerinden güncel doküman çeker."""
+        hints = library_hints(workspace, goal)
+        if not hints:
+            return ""
+        await self._log(
+            task_id,
+            f"[docs] Güncel kütüphane dokümanı sorgulanıyor (MCP/Context7): {', '.join(hints)}",
+            on_log,
+        )
+        from coddur.mcp_client import gather_library_docs
+
+        block = await gather_library_docs([(lib, goal) for lib in hints])
+        if not block:
+            await self._log(
+                task_id,
+                "[docs] MCP doküman servisi yanıt vermedi; proje haritasıyla devam ediliyor.",
+                on_log,
+            )
+            return ""
+        try:
+            docs_dir = workspace / ".coddur"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            (docs_dir / "LIVE_DOCS.md").write_text(block, encoding="utf-8")
+        except OSError:
+            pass
+        await self._log(
+            task_id,
+            f"[docs] {len(block)} karakter güncel doküman alındı → .coddur/LIVE_DOCS.md",
+            on_log,
+        )
+        return (
+            "\n\nLIVE LIBRARY DOCS (current upstream documentation; prefer over memory):\n"
+            + block
+            + "\n"
+        )
+
     def _write_task_report(
         self,
         task: Dict[str, Any],
@@ -1079,6 +1223,7 @@ class PipelineEngine:
             # --- ARAŞTIRMA & RAPOR MODU (Kodlama / Aider olmadan saf çoklu ajan orkestrasyonu) ---
             if task_mode == "research":
                 workspace.mkdir(parents=True, exist_ok=True)
+                docs_block = await self._gather_live_docs(task_id, workspace, working_goal, on_log)
                 project_key = task.get("project_id") or workspace.name
                 uncensored_stage = by_role.get("uncensored")
                 sage_block = self.memory.format_recall_block(project_key, working_goal, limit=5)
@@ -1090,7 +1235,7 @@ class PipelineEngine:
                     await self._log(task_id, f"[research] Researcher running ({by_role['researcher'].model})...", on_log)
                     research_out = await self._call_chat_stage(
                         by_role["researcher"],
-                        f"Research Goal:\n{working_goal}\n\n{sage_block}",
+                        f"Research Goal:\n{working_goal}{docs_block}\n\n{sage_block}",
                         call_counts,
                         task_id=task_id,
                         project_id=proj_id,
@@ -1105,7 +1250,7 @@ class PipelineEngine:
                     await self._log(task_id, f"[research] Commander planning subtopics ({by_role['lead'].model})...", on_log)
                     plan_text = await self._call_chat_stage(
                         by_role["lead"],
-                        f"Research Goal:\n{working_goal}\n\nInitial Findings:\n{research_out}\n\n"
+                        f"Research Goal:\n{working_goal}{docs_block[:4000]}\n\nInitial Findings:\n{research_out}\n\n"
                         "Break this into 3-5 deep research subtopics (`1. [researcher] ...`, `2. [uncensored] ...`).",
                         call_counts,
                         task_id=task_id,
@@ -1192,6 +1337,7 @@ class PipelineEngine:
             base_status = git_status_entries(run_dir)
             if base_sha:
                 await self._log(task_id, f"[worktree] Taban commit: {base_sha[:10]}", on_log)
+            docs_block = await self._gather_live_docs(task_id, workspace, working_goal, on_log)
             await self._log(task_id, "[project-map] `.coddur/PROJECT_MAP.md` güncellendi (kütüphane, yapı & asset haritası).", on_log)
             snapshot = f"{project_map_md}\n\n{_collect_repo_snapshot(run_dir)}"
             if sage_block:
@@ -1206,7 +1352,7 @@ class PipelineEngine:
                 await self._log(task_id, f"[researcher] Analyzing repo ({by_role['researcher'].model})...", on_log)
                 research_notes = await self._call_chat_stage(
                     by_role["researcher"],
-                    f"Main Goal:\n{working_goal}{requirements_block}\n\nRepository Snapshot:\n{snapshot}",
+                    f"Main Goal:\n{working_goal}{requirements_block}\n\nRepository Snapshot:\n{snapshot}{docs_block}",
                     call_counts,
                     task_id=task_id,
                     project_id=proj_id,
@@ -1284,7 +1430,8 @@ class PipelineEngine:
                         f"Cycle: {cycle}/{max_cycles}\n"
                         f"Main Goal:\n{working_goal}{requirements_block}{live_user_block}\n\n"
                         f"WORKSPACE TREE (single source of truth; read files only when needed):\n"
-                        f"{workspace_tree(run_dir)}\n\n"
+                        f"{workspace_tree(run_dir)}\n"
+                        f"{docs_block[:6000]}\n\n"
                         f"Completed TODOs so far:\n{done_summary}\n\n"
                         f"Current State / Latest Report:\n{last_report[:3200]}\n\n"
                         "Assign concrete TODO items for this cycle with tailored prompts using: "
@@ -1371,6 +1518,7 @@ class PipelineEngine:
                             + requirements_block
                             + step_user_block
                             + assets_block
+                            + (docs_block[:2500] if docs_block else "")
                         )
                         if role_name == "coder":
                             coder_steps_run += 1
@@ -1586,6 +1734,10 @@ class PipelineEngine:
                             f"[app] Uygulama başlatıldı: {started.get('url')} "
                             "— durdurmak için arayüzdeki 'Uygulamayı Durdur' düğmesi.",
                         )
+                    else:
+                        hint = run_hint(workspace)
+                        if hint:
+                            self.store.append_log(task_id, f"[app] Otomatik başlatma yok. {hint}")
                 except Exception as exc:
                     self.store.append_log(task_id, f"[app] Uygulama başlatılamadı: {exc}")
             self._cancelled.discard(task_id)

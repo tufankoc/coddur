@@ -159,7 +159,7 @@ def create_app() -> FastAPI:
             return None
         return None
 
-    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.6.0")
+    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.7.0")
     app.state.config = config
     app.state.store = store
     app.state.orchestrator = orchestrator
@@ -544,6 +544,19 @@ def create_app() -> FastAPI:
                 if r.status_code == 200:
                     return Response(content=r.content, media_type="image/png")
         raise HTTPException(status_code=404, detail="Görsel bulunamadı")
+
+    @app.get("/api/docs")
+    async def docs_lookup(library: str, topic: str = "") -> dict:
+        """MCP/Context7 üzerinden bir kütüphanenin güncel dokümanını döndürür."""
+        from coddur.mcp_client import gather_library_docs
+
+        block = await gather_library_docs([(library, topic or library)])
+        if not block:
+            raise HTTPException(
+                status_code=502,
+                detail="Doküman alınamadı (MCP sunucusu/npx erişilemiyor olabilir).",
+            )
+        return {"library": library, "markdown": block}
 
     @app.get("/api/profiles")
     async def list_profiles() -> dict:

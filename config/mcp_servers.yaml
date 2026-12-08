@@ -1,0 +1,22 @@
+# Coddur MCP sunucuları (stdio / JSON-RPC).
+# Ajanlar güncel doküman veya araç bilgisine ihtiyaç duyduğunda ilgili sunucu başlatılır.
+#
+# Windows'ta `npx` otomatik olarak `cmd.exe /c` ile çalıştırılır.
+# Yeni bir MCP eklemek için `command` + `args` (ve gerekirse `env`) yazmanız yeterli.
+
+mcp_servers:
+  context7:
+    label: "Context7 (güncel kütüphane dokümanları)"
+    command: npx
+    args: ["-y", "@upstash/context7-mcp"]
+    enabled: true
+    timeout: 90
+
+  # Örnek: başka bir MCP sunucusu
+  # exa:
+  #   label: "Exa web arama"
+  #   command: npx
+  #   args: ["-y", "exa-mcp-server"]
+  #   env:
+  #     EXA_API_KEY: "anahtar"
+  #   enabled: false
