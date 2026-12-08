@@ -97,6 +97,11 @@ class ProviderKeyRequest(BaseModel):
     api_key: str = Field(..., min_length=8)
 
 
+class TaskExtraPromptRequest(BaseModel):
+    prompt: str = Field(..., min_length=2)
+    resume_if_finished: bool = True
+
+
 class CreateTaskRequest(BaseModel):
     goal: str = Field(..., min_length=3)
     project_id: str = ""
@@ -661,6 +666,65 @@ def create_app() -> FastAPI:
         if remote_res:
             return remote_res
         return {"stopped": False, "task_id": task_id}
+
+    @app.post("/api/tasks/{task_id}/prompt")
+    async def add_task_prompt(task_id: str, req: TaskExtraPromptRequest) -> dict:
+        """Çalışan göreve canlı ek prompt enjekte eder; görev bitmişse aynı workspace'te devam turu açar."""
+        clean = req.prompt.strip()
+        if not clean:
+            raise HTTPException(status_code=400, detail="Ek talimat boş olamaz.")
+
+        task = store.get_task(task_id)
+        if not task:
+            remote_res = await _win_post(
+                f"/api/tasks/{task_id}/prompt",
+                req.model_dump(),
+                timeout=12.0,
+            )
+            if remote_res:
+                return remote_res
+            raise HTTPException(status_code=404, detail="Görev bulunamadı")
+
+        entry = store.append_user_prompt(task_id, clean)
+        await broadcast(task_id, f"[user] Ek talimat: {clean}")
+
+        status = task.get("status", "")
+        if status in ("running", "queued") or not req.resume_if_finished:
+            return {
+                "ok": True,
+                "mode": "injected_live",
+                "task_id": task_id,
+                "entry": entry,
+                "message": "Ek talimat canlı göreve enjekte edildi — sıradaki adımda uygulanacak.",
+            }
+
+        # Görev bitmiş/durmuşsa aynı workspace + pipeline üzerinde devam görevi başlat
+        meta = task.get("metadata") or {}
+        followup_goal = f"{task.get('goal', '').strip()}\n\nEk Kullanıcı Talimatı:\n- {clean}"
+        followup = store.create_task(
+            goal=followup_goal,
+            profile=task.get("profile") or config.default_profile,
+            workspace=task.get("workspace") or str(DEFAULT_WORKSPACES_DIR / "default"),
+            test_cmd=task.get("test_cmd") or "auto",
+            project_id=task.get("project_id") or "",
+            metadata={
+                "mode": meta.get("mode", "pipeline"),
+                "repo_url": meta.get("repo_url", ""),
+                "pipeline": meta.get("pipeline") or [s.model_dump() for s in load_default_pipeline()],
+                "parent_task_id": task_id,
+            },
+        )
+        if not _is_worker_busy():
+            _launch_local_task(followup)
+        return {
+            "ok": True,
+            "mode": "started_followup",
+            "task_id": followup["id"],
+            "parent_task_id": task_id,
+            "task": followup,
+            "entry": entry,
+            "message": f"Görev bitmişti — ek talimatla yeni devam görevi başlatıldı ({followup['id']}).",
+        }
 
     @app.get("/api/tasks/{task_id}/messages")
     async def task_messages(task_id: str) -> dict:

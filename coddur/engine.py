@@ -904,10 +904,33 @@ class PipelineEngine:
             consecutive_failures = 0
             all_completed_titles: List[str] = []
             master_todos: List[Dict[str, object]] = []
+            seen_user_prompt_count = 0
+
+            def _format_live_user_prompts() -> tuple[str, int]:
+                items = self.store.get_user_prompts(task_id)
+                if not items:
+                    return "", 0
+                lines = [f"- ({i + 1}) {p.get('prompt', '').strip()}" for i, p in enumerate(items) if p.get("prompt")]
+                if not lines:
+                    return "", 0
+                block = (
+                    "\n\nUSER LIVE ADDITIONAL PROMPTS (HIGHEST PRIORITY — APPLY THESE IMMEDIATELY):\n"
+                    + "\n".join(lines)
+                )
+                return block, len(lines)
 
             for cycle in range(1, max_cycles + 1):
                 if task_id in self._cancelled:
                     return "stopped"
+
+                live_user_block, current_user_prompt_count = _format_live_user_prompts()
+                has_new_user_prompt = current_user_prompt_count > seen_user_prompt_count
+                if has_new_user_prompt:
+                    await self._log(
+                        task_id,
+                        f"[tur {cycle}] Kullanıcının {current_user_prompt_count} ek talimatı Baş Komutan bağlamına enjekte edildi.",
+                        on_log,
+                    )
 
                 # Faz A: Ana Coddur (Baş Komutan) her ajana özel promptla yeni TODO'ları çıkarır
                 todos = [{"assigned_to": "coder", "title": working_goal, "custom_prompt": ""}]
@@ -925,12 +948,12 @@ class PipelineEngine:
                     )
                     lead_prompt = (
                         f"Cycle: {cycle}/{max_cycles}\n"
-                        f"Main Goal:\n{working_goal}{requirements_block}\n\n"
+                        f"Main Goal:\n{working_goal}{requirements_block}{live_user_block}\n\n"
                         f"Completed TODOs so far:\n{done_summary}\n\n"
                         f"Current State / Latest Report:\n{last_report[:3200]}\n\n"
                         "Assign concrete TODO items for this cycle with tailored prompts using: "
                         "`1. [coder] Short title | PROMPT: Exact instructions`. "
-                        "Cover every unmet requirement above; do not repeat completed work. "
+                        "Cover every unmet requirement and user additional prompt above; do not repeat completed work. "
                         "If everything is complete and tests pass, reply ONLY: ALL_DONE."
                     )
                     plan_text = await self._call_chat_stage(
@@ -942,7 +965,8 @@ class PipelineEngine:
                         uncensored_fallback=uncensored_stage,
                         on_log=on_log,
                     )
-                    if "ALL_DONE" in plan_text.upper() and cycle > 1 and consecutive_failures == 0:
+                    seen_user_prompt_count = current_user_prompt_count
+                    if "ALL_DONE" in plan_text.upper() and cycle > 1 and consecutive_failures == 0 and not has_new_user_prompt:
                         await self._log(
                             task_id,
                             f"[tur {cycle}] Commander confirmed ALL_DONE — yeni TODO yok, testler ve kabul hakemi doğrulayacak.",
@@ -989,11 +1013,13 @@ class PipelineEngine:
                         step["status"] = "running"
                         self.store.set_steps(task_id, master_todos)
                         tailored = str(step.get("custom_prompt") or "").strip()
+                        step_user_block, _ = _format_live_user_prompts()
                         instruction = (
                             f"Cycle {cycle} — Main Goal: {working_goal}\n"
                             f"TODO #{step['index']}: {step['title']}\n"
                             + (f"\nCommander's Tailored Prompt:\n{tailored}" if tailored else "")
                             + requirements_block
+                            + step_user_block
                         )
                         if role_name == "coder":
                             await self._run_coder_step(task_id, run_dir, stage_obj, instruction, "", on_log)

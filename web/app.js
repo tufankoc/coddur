@@ -1233,6 +1233,68 @@ document.getElementById("btn-advisor").addEventListener("click", async () => {
   alert("Dış danışman paketi panoya kopyalandı.");
 });
 
+async function sendExtraPrompt() {
+  const input = document.getElementById("extra-prompt-input");
+  const btn = document.getElementById("btn-send-extra-prompt");
+  if (!input) return;
+  const text = input.value.trim();
+  if (!text) return;
+
+  if (!activeTaskId) {
+    if (activeProjectId) {
+      btn.disabled = true;
+      try {
+        const res = await fetchJSON(
+          `/api/projects/${activeProjectId}/run`,
+          { method: "POST", body: JSON.stringify({ goal: text, start_immediately: true }) },
+          20000
+        );
+        input.value = "";
+        showToast("Proje için yeni ek görev başlatıldı.", "ok");
+        await loadTasks();
+        const tid = (res.task && res.task.task && res.task.task.id) || (res.task && res.task.id);
+        if (tid) selectTask(tid);
+      } catch (e) {
+        showToast("Gönderilemedi: " + e.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+    showToast("Önce bir görev veya proje seçin.", "err");
+    return;
+  }
+
+  btn.disabled = true;
+  try {
+    const res = await fetchJSON(
+      `/api/tasks/${activeTaskId}/prompt`,
+      { method: "POST", body: JSON.stringify({ prompt: text, resume_if_finished: true }) },
+      20000
+    );
+    input.value = "";
+    showToast(res.message || "Ek prompt gönderildi.", "ok");
+    await loadTasks();
+    if (res.mode === "started_followup" && res.task_id) {
+      selectTask(res.task_id);
+    } else {
+      await loadWarRoomMessages();
+    }
+  } catch (e) {
+    showToast("Ek prompt gönderilemedi: " + e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+on("btn-send-extra-prompt", "click", sendExtraPrompt);
+on("extra-prompt-input", "keydown", (ev) => {
+  if (ev.key === "Enter" && !ev.shiftKey) {
+    ev.preventDefault();
+    sendExtraPrompt();
+  }
+});
+
 async function loadImageStatus() {
   try {
     const st = await fetchJSON("/api/images/status");

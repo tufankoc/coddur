@@ -269,9 +269,17 @@
 
             <!-- Ajan Bazlı Ayrı Konuşma Filtresi -->
             <div id="warroom-filters" class="flex flex-wrap gap-1.5 mb-3"></div>
-            <div id="subpane-warroom" class="space-y-3 overflow-y-auto max-h-[58vh] pr-1"></div>
-            <div id="subpane-logs" class="hidden">
-              <pre id="log-output" class="rounded-xl bg-zinc-950 border border-white/10 p-3.5 text-xs font-mono text-zinc-300 max-h-[62vh] overflow-y-auto"></pre>
+            <div id="subpane-warroom" class="space-y-3 overflow-y-auto max-h-[54vh] pr-1 flex-1"></div>
+            <div id="subpane-logs" class="hidden flex-1">
+              <pre id="log-output" class="rounded-xl bg-zinc-950 border border-white/10 p-3.5 text-xs font-mono text-zinc-300 max-h-[58vh] overflow-y-auto"></pre>
+            </div>
+
+            <!-- Canlı Ek Prompt / Müdahale Çubuğu -->
+            <div class="mt-3 pt-3 border-t border-white/10">
+              <div class="flex gap-2">
+                <input id="extra-prompt-input" type="text" placeholder="Ek prompt / talimat yaz (çalışırken anında enjekte edilir, bittiyse devam turu başlatır)..." class="flex-1 rounded-xl bg-zinc-950 border border-white/10 px-3.5 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-lime-500" />
+                <button id="btn-send-extra-prompt" class="px-4 py-2 rounded-xl text-xs font-semibold bg-lime-500 hover:bg-lime-400 text-zinc-950 transition shrink-0">Ek Prompt Gönder</button>
+              </div>
             </div>
           </div>
         </div>
@@ -498,6 +506,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>

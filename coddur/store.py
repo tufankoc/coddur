@@ -349,6 +349,49 @@ class TaskStore:
                 rows = list(reversed(rows))
         return [dict(r) for r in rows]
 
+    def append_user_prompt(self, task_id: str, prompt: str) -> Optional[Dict[str, Any]]:
+        """Çalışan veya bitmiş bir göreve kullanıcının canlı ek talimatını kaydeder."""
+        clean = prompt.strip()
+        if not clean:
+            return None
+        now = _utc_now()
+        entry = {"id": uuid.uuid4().hex[:8], "prompt": clean, "created_at": now}
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT project_id, metadata FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if not row:
+                return None
+            meta = json.loads(row["metadata"] or "{}")
+            prompts = list(meta.get("user_prompts") or [])
+            prompts.append(entry)
+            meta["user_prompts"] = prompts
+            conn.execute(
+                "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), now, task_id),
+            )
+            proj_id = row["project_id"] or ""
+        self.append_log(task_id, f"[user] Ek talimat: {clean}")
+        self.add_agent_message(
+            task_id=task_id,
+            project_id=proj_id,
+            role="user",
+            label="Kullanıcı Ek Talimatı",
+            model="human",
+            prompt=clean,
+            response="Ajan kuyruğuna eklendi — bir sonraki adım/turda öncelikli uygulanacak.",
+            status="ok",
+            note="live_steering",
+        )
+        return entry
+
+    def get_user_prompts(self, task_id: str) -> List[Dict[str, Any]]:
+        task = self.get_task(task_id)
+        if not task:
+            return []
+        return list((task.get("metadata") or {}).get("user_prompts") or [])
+
     @staticmethod
     def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         return {
