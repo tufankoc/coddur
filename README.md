@@ -20,6 +20,10 @@ RTX 5060 (8 GB VRAM) + LM Studio + NVIDIA NIM ücretsiz bulut + Aider tabanlı h
 - **Sahte başarı engeli:** Kodlayıcı çalıştığı halde tek bir dosya bile değişmediyse "testler geçti" olsa bile görev tamamlanmış sayılmaz.
 - **Yeniden başlatmaya dayanıklı:** Sunucu kapanıp açıldığında yarıda kalmış görevler `interrupted` olarak işaretlenir (sonsuza dek "çalışıyor" görünmez) ve kuyruktaki görev otomatik sürdürülür.
 - **Log şişmesi yok:** Görev başına son 2000 log satırı tutulur; tam ajan konuşmaları ayrı tabloda saklanır.
+- **Uygulama otomatik ayağa kalkar:** Görev başarıyla bitince çalışma dizinindeki uygulama (Node/Vite, FastAPI, Python, statik site) arka planda başlatılır ve URL'si rapora/loga yazılır. Arayüzden "Uygulamayı Başlat / Durdur" ile de yönetilir; çıktı `.coddur/app.log`, durum `.coddur/app.json` içinde.
+- **Kendi kendine tekrar:** Proje ayarındaki "Maksimum tur" zincirin kaç tura kadar süreceğini, "Otomatik tekrar" ise başarılı görevden sonra aynı hedefin kaç kez daha iyileştirilerek yeniden çalışacağını belirler.
+- **Elle test talimatları:** Proje kartına yazdığınız "şunlar çalışmalı / şu şartları kontrol et" metinleri Baş Komutan, Tester ve Kabul Hakemi'ne iletilir.
+- **Klasör yapısı görünür:** Arayüzdeki "Klasör Yapısı" sekmesinden tüm dosya ağacı görülür, dosyalar önizlenir. Ajanlar her turda kompakt ağacı + `.coddur/PROJECT_MAP.md` haritasını alır; körlemesine dosya okumak zorunda kalmaz.
 
 ## Görsel Üretici (Text-to-Image)
 

@@ -49,6 +49,8 @@ class TaskStore:
                     test_cmd TEXT DEFAULT '',
                     target_host TEXT DEFAULT 'local',
                     max_fix_cycles INTEGER DEFAULT 4,
+                    auto_repeat INTEGER DEFAULT 0,
+                    test_notes TEXT DEFAULT '',
                     pipeline TEXT DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -98,6 +100,10 @@ class TaskStore:
                 conn.execute("ALTER TABLE projects ADD COLUMN description TEXT DEFAULT ''")
             if "brief" not in pcols:
                 conn.execute("ALTER TABLE projects ADD COLUMN brief TEXT DEFAULT ''")
+            if "test_notes" not in pcols:
+                conn.execute("ALTER TABLE projects ADD COLUMN test_notes TEXT DEFAULT ''")
+            if "auto_repeat" not in pcols:
+                conn.execute("ALTER TABLE projects ADD COLUMN auto_repeat INTEGER DEFAULT 0")
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
             for col, ddl in [
                 ("project_id", "TEXT DEFAULT ''"),
@@ -119,6 +125,8 @@ class TaskStore:
         test_cmd: str = "pytest -q",
         target_host: str = "local",
         max_fix_cycles: int = 4,
+        auto_repeat: int = 0,
+        test_notes: str = "",
         pipeline: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         proj_id = uuid.uuid4().hex[:10]
@@ -127,8 +135,9 @@ class TaskStore:
             conn.execute(
                 """
                 INSERT INTO projects
-                    (id, name, description, brief, repo_url, branch, workspace, test_cmd, target_host, max_fix_cycles, pipeline, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, name, description, brief, repo_url, branch, workspace, test_cmd, target_host,
+                     max_fix_cycles, auto_repeat, test_notes, pipeline, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     proj_id,
@@ -141,6 +150,8 @@ class TaskStore:
                     test_cmd,
                     target_host,
                     max_fix_cycles,
+                    auto_repeat,
+                    test_notes,
                     json.dumps(pipeline or [], ensure_ascii=False),
                     now,
                     now,
@@ -159,7 +170,10 @@ class TaskStore:
         return [self._project_row_to_dict(r) for r in rows]
 
     def update_project(self, project_id: str, **fields: Any) -> None:
-        allowed = {"name", "description", "brief", "repo_url", "branch", "workspace", "test_cmd", "target_host", "max_fix_cycles"}
+        allowed = {
+            "name", "description", "brief", "repo_url", "branch", "workspace", "test_cmd",
+            "target_host", "max_fix_cycles", "auto_repeat", "test_notes",
+        }
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
         if not updates:
             return
@@ -190,6 +204,8 @@ class TaskStore:
             "test_cmd": row["test_cmd"],
             "target_host": row["target_host"],
             "max_fix_cycles": row["max_fix_cycles"],
+            "auto_repeat": row["auto_repeat"] if "auto_repeat" in row.keys() else 0,
+            "test_notes": row["test_notes"] if "test_notes" in row.keys() else "",
             "pipeline": json.loads(row["pipeline"] or "[]"),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],

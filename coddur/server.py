@@ -6,6 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
+from urllib.parse import quote
 
 import httpx
 import uvicorn
@@ -14,6 +15,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from coddur.app_runner import get_app_status, start_app, stop_app
 from coddur.config import (
     DEFAULT_DATA_DIR,
     DEFAULT_WORKSPACES_DIR,
@@ -52,6 +54,8 @@ class CreateProjectRequest(BaseModel):
     test_cmd: str = "auto"
     target_host: str = "windows_5060"  # "local" | "windows_5060"
     max_fix_cycles: int = 4
+    auto_repeat: int = 0
+    test_notes: str = ""
     pipeline: Optional[List[Dict[str, Any]]] = None
 
 
@@ -64,6 +68,8 @@ class UpdateProjectRequest(BaseModel):
     test_cmd: Optional[str] = None
     target_host: Optional[str] = None
     max_fix_cycles: Optional[int] = None
+    auto_repeat: Optional[int] = None
+    test_notes: Optional[str] = None
 
 
 class RunProjectRequest(BaseModel):
@@ -153,7 +159,7 @@ def create_app() -> FastAPI:
             return None
         return None
 
-    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.5.0")
+    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.6.0")
     app.state.config = config
     app.state.store = store
     app.state.orchestrator = orchestrator
@@ -219,6 +225,27 @@ def create_app() -> FastAPI:
                         store.update_status(current_id, "failed", current_stage="queue-error")
                     finally:
                         launched_task_ids.discard(current_id)
+
+                    # Otomatik tekrar: proje ayarında N tekrar varsa başarılı görevden sonra
+                    # aynı hedefi iyileştirme talimatıyla yeniden kuyruğa ekle.
+                    fresh_current = store.get_task(current_id) or {}
+                    current_meta = fresh_current.get("metadata") or {}
+                    repeat_left = int(current_meta.get("repeat_left") or 0)
+                    if fresh_current.get("status") == "completed" and repeat_left > 0 and current_meta.get("mode") != "single_aider":
+                        follow = store.create_task(
+                            goal=(fresh_current.get("goal") or "")
+                            + "\n\nOTOMATİK TEKRAR: Önceki çıktıyı gözden geçir, eksikleri tamamla ve kaliteyi iyileştir.",
+                            profile=fresh_current.get("profile") or config.default_profile,
+                            workspace=fresh_current.get("workspace") or "",
+                            test_cmd=fresh_current.get("test_cmd") or "",
+                            project_id=fresh_current.get("project_id") or "",
+                            metadata={**current_meta, "repeat_left": repeat_left - 1},
+                        )
+                        store.append_log(
+                            current_id,
+                            f"[repeat] Otomatik tekrar kuyruğa eklendi: {follow['id']} ({repeat_left - 1} tekrar kaldı)",
+                        )
+
                     # Bitince kuyrukta ("queued") bekleyen sıradaki görevi otomatik başlat
                     queued = [t for t in reversed(store.list_tasks(limit=30)) if t["status"] == "queued"]
                     current = queued[0] if queued else None
@@ -229,6 +256,11 @@ def create_app() -> FastAPI:
                             launched_task_ids.add(str(current["id"]))
             finally:
                 active_worker_ref["task"] = None
+                # Yarış penceresi: görev bitişiyle kuyruk kontrolü arasında yeni görev
+                # eklenmiş olabilir; aktif iş kalmadıysa hemen sürdür.
+                queued = [t for t in reversed(store.list_tasks(limit=30)) if t["status"] == "queued"]
+                if queued and not launched_task_ids:
+                    _launch_local_task(queued[0])
 
         active_worker_ref["task"] = asyncio.create_task(_run_and_drain_queue(task))
 
@@ -550,6 +582,8 @@ def create_app() -> FastAPI:
             test_cmd=req.test_cmd,
             target_host=req.target_host,
             max_fix_cycles=req.max_fix_cycles,
+            auto_repeat=req.auto_repeat,
+            test_notes=req.test_notes,
             pipeline=merged,
         )
 
@@ -656,6 +690,7 @@ def create_app() -> FastAPI:
             )
         ]
 
+        project_meta = project or {}
         task = store.create_task(
             goal=req.goal,
             profile=profile_name,
@@ -666,6 +701,8 @@ def create_app() -> FastAPI:
                 "mode": req.mode,
                 "repo_url": repo_url,
                 "pipeline": merged_pipeline,
+                "repeat_left": int(project_meta.get("auto_repeat") or 0),
+                "test_notes": project_meta.get("test_notes") or "",
             },
         )
 
@@ -799,6 +836,107 @@ def create_app() -> FastAPI:
         if remote_msgs:
             return remote_msgs
         return {"messages": []}
+
+    # --- Görevin uygulamasını başlat/durdur (web sitesi, API, statik vb.) ---
+    @app.get("/api/tasks/{task_id}/app/status")
+    async def task_app_status(task_id: str) -> dict:
+        task = store.get_task(task_id)
+        if not task:
+            remote_res = await _win_get(f"/api/tasks/{task_id}/app/status")
+            if remote_res:
+                return remote_res
+            raise HTTPException(status_code=404, detail="Görev bulunamadı")
+        workspace = Path(task["workspace"]).expanduser().resolve()
+        return await asyncio.to_thread(get_app_status, workspace)
+
+    @app.post("/api/tasks/{task_id}/app/start")
+    async def task_app_start(task_id: str) -> dict:
+        task = store.get_task(task_id)
+        if not task:
+            # Görev Windows 5060'da çalışıyorsa başlatmayı oraya ilet.
+            remote_res = await _win_post(f"/api/tasks/{task_id}/app/start", {}, timeout=900.0)
+            if remote_res:
+                return remote_res
+            raise HTTPException(status_code=404, detail="Görev bulunamadı")
+        workspace = Path(task["workspace"]).expanduser().resolve()
+        try:
+            res = await start_app(workspace)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if not res:
+            raise HTTPException(
+                status_code=400,
+                detail="Bu çalışma dizininde başlatılacak uygulama bulunamadı "
+                "(package.json, index.html veya main.py yok).",
+            )
+        return res
+
+    @app.post("/api/tasks/{task_id}/app/stop")
+    async def task_app_stop(task_id: str) -> dict:
+        task = store.get_task(task_id)
+        if not task:
+            remote_res = await _win_post(f"/api/tasks/{task_id}/app/stop", {}, timeout=60.0)
+            if remote_res:
+                return remote_res
+            raise HTTPException(status_code=404, detail="Görev bulunamadı")
+        workspace = Path(task["workspace"]).expanduser().resolve()
+        return await stop_app(workspace)
+
+    # --- Klasör yapısı & dosya önizleme (ajanlar PROJECT_MAP'ten okur, insan da buradan görür) ---
+    @app.get("/api/tasks/{task_id}/files")
+    async def task_files(task_id: str, path: str = "", max_entries: int = 800) -> dict:
+        task = store.get_task(task_id)
+        if not task:
+            remote_res = await _win_get(f"/api/tasks/{task_id}/files?path={quote(path)}&max_entries={max_entries}")
+            if remote_res:
+                return remote_res
+            raise HTTPException(status_code=404, detail="Görev bulunamadı")
+
+        workspace = Path(task["workspace"]).expanduser().resolve()
+        target = (workspace / path).resolve() if path else workspace
+        try:
+            target.relative_to(workspace)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Geçersiz yol") from None
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Yol bulunamadı")
+
+        if target.is_file():
+            rel = str(target.relative_to(workspace))
+            binary_suffixes = {
+                ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz",
+                ".tar", ".whl", ".so", ".dylib", ".dll", ".exe", ".bin", ".mp4", ".mp3",
+                ".woff", ".woff2", ".ttf", ".otf", ".pyc",
+            }
+            if target.suffix.lower() in binary_suffixes:
+                return {"path": rel, "type": "file", "binary": True, "size": target.stat().st_size, "content": ""}
+            return {
+                "path": rel,
+                "type": "file",
+                "binary": False,
+                "size": target.stat().st_size,
+                "content": target.read_text(encoding="utf-8", errors="replace")[:200_000],
+            }
+
+        ignore_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", "dist", "build", ".next"}
+        entries: List[Dict[str, Any]] = []
+        for item in sorted(target.rglob("*")):
+            rel = item.relative_to(workspace)
+            if any(part in ignore_dirs for part in rel.parts):
+                continue
+            is_dir = item.is_dir()
+            entries.append(
+                {
+                    "path": str(rel),
+                    "name": item.name,
+                    "type": "dir" if is_dir else "file",
+                    "depth": len(rel.parts),
+                    "size": item.stat().st_size if item.is_file() else 0,
+                }
+            )
+            if len(entries) >= max_entries:
+                break
+        return {"path": path, "type": "dir", "entries": entries}
 
     @app.get("/api/projects/{project_id}/messages")
     async def project_messages(project_id: str) -> dict:

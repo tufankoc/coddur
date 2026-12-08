@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,7 @@ from coddur.engine import (
     git_head,
     recover_stale_tasks,
     workspace_has_changes,
+    workspace_tree,
 )
 from coddur.memory import SageMemory
 from coddur.orchestrator import build_aider_command
@@ -320,7 +323,7 @@ def test_pipeline_end_to_end_merges_output_to_workspace(tmp_path: Path, monkeypa
         profile="hybrid_27b_14b",
         workspace=str(workspace),
         project_id=project["id"],
-        metadata={"mode": "pipeline"},
+        metadata={"mode": "pipeline", "auto_start_app": False},
     )
     engine = PipelineEngine(load_config(), store, memory=SageMemory(tmp_path / "sage.db"))
 
@@ -384,7 +387,7 @@ def test_live_user_prompt_reenters_the_chain(tmp_path: Path, monkeypatch: pytest
         profile="hybrid_27b_14b",
         workspace=str(workspace),
         project_id=project["id"],
-        metadata={"mode": "pipeline"},
+        metadata={"mode": "pipeline", "auto_start_app": False},
     )
     engine = PipelineEngine(load_config(), store, memory=SageMemory(tmp_path / "sage.db"))
 
@@ -434,7 +437,7 @@ def test_coder_with_no_output_cannot_fake_success(tmp_path: Path, monkeypatch: p
         profile="hybrid_27b_14b",
         workspace=str(workspace),
         project_id=project["id"],
-        metadata={"mode": "pipeline"},
+        metadata={"mode": "pipeline", "auto_start_app": False},
     )
     engine = PipelineEngine(load_config(), store, memory=SageMemory(tmp_path / "sage.db"))
 
@@ -460,3 +463,122 @@ def test_coder_with_no_output_cannot_fake_success(tmp_path: Path, monkeypatch: p
     fresh = store.get_task(task["id"])
     assert fresh["current_stage"] == "no-output"
     assert not (workspace / "hello.py").exists()
+
+
+def test_workspace_tree_is_compact_and_skips_noise(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "junk.js").write_text("x", encoding="utf-8")
+    tree = workspace_tree(tmp_path)
+    assert "[src/]" in tree and "main.py" in tree
+    assert "node_modules" not in tree
+
+
+def test_project_test_notes_and_auto_repeat_roundtrip(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path / "t.db")
+    proj = store.create_project(
+        name="x",
+        workspace=str(tmp_path / "ws"),
+        test_notes="- giriş çalışmalı",
+        auto_repeat=2,
+        max_fix_cycles=6,
+    )
+    assert proj["test_notes"] == "- giriş çalışmalı"
+    assert proj["auto_repeat"] == 2
+    assert proj["max_fix_cycles"] == 6
+
+    store.update_project(proj["id"], auto_repeat=1, test_notes="yeni talimat")
+    fresh = store.get_project(proj["id"])
+    assert fresh["auto_repeat"] == 1
+    assert fresh["test_notes"] == "yeni talimat"
+
+
+def test_app_runner_detects_node_and_static(tmp_path: Path) -> None:
+    from coddur import app_runner
+
+    (tmp_path / "package.json").write_text(
+        json.dumps({"scripts": {"dev": "vite"}, "devDependencies": {"vite": "^5"}}),
+        encoding="utf-8",
+    )
+    spec = app_runner.detect_app(tmp_path)
+    assert spec is not None
+    assert spec["label"] == "node"
+    assert spec["port"] == 5173
+    assert "--host" in spec["command"]
+
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text("<h1>merhaba</h1>", encoding="utf-8")
+    static_spec = app_runner.detect_app(static_dir)
+    assert static_spec is not None and static_spec["label"] == "static"
+
+
+def test_app_runner_starts_serves_and_stops(tmp_path: Path) -> None:
+    from coddur import app_runner
+
+    (tmp_path / "index.html").write_text("<h1>merhaba</h1>", encoding="utf-8")
+
+    async def scenario() -> None:
+        started = await app_runner.start_app(tmp_path)
+        try:
+            assert started is not None and started["url"]
+            port = started["port"]
+            body = await asyncio.to_thread(
+                lambda: urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode()
+            )
+            assert "merhaba" in body
+            again = await app_runner.start_app(tmp_path)
+            assert again is not None and again["port"] == port  # idempotent
+            status = await asyncio.to_thread(app_runner.get_app_status, tmp_path)
+            assert status["running"] is True
+        finally:
+            stopped = await app_runner.stop_app(tmp_path)
+            assert stopped["stopped"] is True
+        assert app_runner.get_app_status(tmp_path)["running"] is False
+
+    asyncio.run(scenario())
+
+
+def test_server_file_tree_and_preview_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from coddur import engine as engine_module
+    from coddur import server
+
+    monkeypatch.setattr(server, "DEFAULT_DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(server, "DEFAULT_WORKSPACES_DIR", tmp_path / "workspaces")
+    monkeypatch.setattr(engine_module, "DEFAULT_DATA_DIR", tmp_path / "data")
+    app = server.create_app()
+
+    workspace = tmp_path / "project"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "index.html").write_text("merhaba", encoding="utf-8")
+    (workspace / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
+
+    with TestClient(app) as client:
+        project = client.post(
+            "/api/projects", json={"name": "demo", "workspace": str(workspace)}
+        ).json()
+        task = client.post(
+            "/api/tasks",
+            json={
+                "goal": "dosya ağacı",
+                "project_id": project["id"],
+                "workspace": str(workspace),
+                "start_immediately": False,
+            },
+        ).json()
+
+        listing = client.get(f"/api/tasks/{task['id']}/files")
+        assert listing.status_code == 200
+        paths = [entry["path"] for entry in listing.json()["entries"]]
+        assert "index.html" in paths
+        assert any(path.startswith("src") for path in paths)
+
+        preview = client.get(f"/api/tasks/{task['id']}/files", params={"path": "index.html"})
+        assert preview.status_code == 200
+        assert preview.json()["content"] == "merhaba"
+
+        traversal = client.get(f"/api/tasks/{task['id']}/files", params={"path": "../outside.txt"})
+        assert traversal.status_code in (400, 404)

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+from coddur.app_runner import start_app
 from coddur.config import CoddurConfig, DEFAULT_DATA_DIR, ModelProfile
 from coddur.direct_coder import NoFileBlocks, collect_workspace_files, direct_edit
 from coddur.guards import RepetitionGuard, review_workspace_diff
@@ -55,6 +56,33 @@ def _collect_repo_snapshot(workspace: Path, max_files: int = 80) -> str:
             agents_md += f"\n--- {candidate.name} ---\n{text}\n"
             break
     return f"Dosyalar:\n{tree_str}\n{agents_md}"
+
+
+def workspace_tree(workspace: Path, max_entries: int = 80, max_depth: int = 3) -> str:
+    """Ajanların hızlı bakması için kompakt klasör ağacı (tam dosya içeriği yok)."""
+    ignore = {
+        ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
+        "dist", "build", ".next", ".coddur",
+    }
+    lines: List[str] = []
+    try:
+        for root, dirs, files in os.walk(workspace):
+            rel_root = Path(root).relative_to(workspace)
+            depth = 0 if str(rel_root) == "." else len(rel_root.parts)
+            dirs[:] = [d for d in sorted(dirs) if d not in ignore]
+            if depth >= max_depth:
+                dirs[:] = []
+            for d in dirs:
+                lines.append("  " * depth + f"[{d}/]")
+                if len(lines) >= max_entries:
+                    return "\n".join(lines)
+            for fname in sorted(files):
+                lines.append("  " * depth + fname)
+                if len(lines) >= max_entries:
+                    return "\n".join(lines)
+    except OSError:
+        pass
+    return "\n".join(lines) or "(boş klasör)"
 
 
 def detect_test_command(workspace: Path) -> str:
@@ -1010,6 +1038,18 @@ class PipelineEngine:
             if project_brief
             else ""
         )
+        test_notes = (
+            (project.get("test_notes") if project else "")
+            or task.get("metadata", {}).get("test_notes", "")
+            or ""
+        ).strip()
+        test_notes_block = (
+            "\n\nMANUAL TEST INSTRUCTIONS (the user will verify these too):\n"
+            f"{test_notes[:4000]}\n"
+            if test_notes
+            else ""
+        )
+        requirements_block += test_notes_block
         raw_pipeline = (project["pipeline"] if project else None) or task.get("metadata", {}).get("pipeline")
         stages = merge_pipeline_with_defaults(raw_pipeline)
         by_role = {s.role: s for s in stages if s.enabled}
@@ -1243,6 +1283,8 @@ class PipelineEngine:
                     lead_prompt = (
                         f"Cycle: {cycle}/{max_cycles}\n"
                         f"Main Goal:\n{working_goal}{requirements_block}{live_user_block}\n\n"
+                        f"WORKSPACE TREE (single source of truth; read files only when needed):\n"
+                        f"{workspace_tree(run_dir)}\n\n"
                         f"Completed TODOs so far:\n{done_summary}\n\n"
                         f"Current State / Latest Report:\n{last_report[:3200]}\n\n"
                         "Assign concrete TODO items for this cycle with tailored prompts using: "
@@ -1393,7 +1435,7 @@ class PipelineEngine:
                         self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:acceptance")
                         accepted, review = await self._project_acceptance(
                             by_role.get("lead"),
-                            project_brief + _format_live_user_prompts()[0],
+                            project_brief + test_notes_block + _format_live_user_prompts()[0],
                             run_dir,
                             test_out,
                             all_completed_titles,
@@ -1481,7 +1523,8 @@ class PipelineEngine:
                 elif tester_stage:
                     last_report = await self._call_chat_stage(
                         tester_stage,
-                        f"Tur {cycle} toplu test çıktısını özetle ve Baş Komutan için kalan hataları listele:\n{test_out}",
+                        f"Tur {cycle} toplu test çıktısını özetle ve Baş Komutan için kalan hataları listele:\n{test_out}"
+                        f"{test_notes_block}",
                         call_counts,
                         task_id=task_id,
                         project_id=proj_id,
@@ -1521,9 +1564,28 @@ class PipelineEngine:
             except Exception as exc:  # rapor hatası asıl görevi maskelemesin
                 self.store.append_log(task_id, f"[rapor] Rapor yazılamadı: {exc}")
 
+            merged = True
             if active_wt is not None:
                 merged, merge_msg = finalize_task_worktree(active_wt, task_id)
                 self.store.append_log(task_id, f"[worktree] {merge_msg}")
                 if merged:
                     cleanup_task_worktree(active_wt, keep_branch=True)
+
+            # Görev başarıyla bittiyse uygulamayı da ayağa kaldır (web sitesi/API/statik).
+            final_status = str((self.store.get_task(task_id) or {}).get("status") or "")
+            if (
+                merged
+                and final_status == "completed"
+                and bool(task.get("metadata", {}).get("auto_start_app", True))
+            ):
+                try:
+                    started = await start_app(workspace)
+                    if started:
+                        self.store.append_log(
+                            task_id,
+                            f"[app] Uygulama başlatıldı: {started.get('url')} "
+                            "— durdurmak için arayüzdeki 'Uygulamayı Durdur' düğmesi.",
+                        )
+                except Exception as exc:
+                    self.store.append_log(task_id, f"[app] Uygulama başlatılamadı: {exc}")
             self._cancelled.discard(task_id)

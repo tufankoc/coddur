@@ -307,6 +307,8 @@ document.querySelectorAll(".subtab-btn").forEach((btn) => {
     btn.classList.remove("text-zinc-400");
     document.getElementById("subpane-warroom").classList.toggle("hidden", sub !== "warroom");
     document.getElementById("subpane-logs").classList.toggle("hidden", sub !== "logs");
+    document.getElementById("subpane-files").classList.toggle("hidden", sub !== "files");
+    if (sub === "files") loadFileTree();
   });
 });
 
@@ -317,6 +319,9 @@ function openProjModal(project = null) {
   document.getElementById("m-proj-name").value = project?.name || "";
   document.getElementById("m-proj-desc").value = project?.description || "";
   document.getElementById("m-proj-brief").value = project?.brief || "";
+  document.getElementById("m-proj-max-cycles").value = project?.max_fix_cycles ?? 4;
+  document.getElementById("m-proj-auto-repeat").value = project?.auto_repeat ?? 0;
+  document.getElementById("m-proj-test-notes").value = project?.test_notes || "";
   renderBriefChips();
   document.getElementById("m-proj-name").dataset.edited = project ? "1" : "";
   document.getElementById("m-proj-autostart").checked = !project;
@@ -420,6 +425,9 @@ on("proj-form", "submit", async (ev) => {
     brief: document.getElementById("m-proj-brief").value.trim(),
     test_cmd: "auto",
     target_host: document.getElementById("target-host")?.value || "windows_5060",
+    max_fix_cycles: parseInt(document.getElementById("m-proj-max-cycles").value, 10) || 4,
+    auto_repeat: parseInt(document.getElementById("m-proj-auto-repeat").value, 10) || 0,
+    test_notes: document.getElementById("m-proj-test-notes").value.trim(),
     pipeline: readPipelineFromEditor(),
   };
   const autostart = document.getElementById("m-proj-autostart").checked;
@@ -1078,6 +1086,8 @@ async function watchTask(taskId) {
   document.getElementById("log-output").textContent = task.logs.map((l) => l.msg).join("\n");
   await loadWarRoomMessages();
   loadTasks();
+  loadAppStatus();
+  if (!document.getElementById("subpane-files")?.classList.contains("hidden")) loadFileTree();
 
   if (activeSocket) activeSocket.close();
   const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -1092,6 +1102,130 @@ async function watchTask(taskId) {
     renderTodos(fresh.steps);
     await loadWarRoomMessages();
   };
+}
+
+// --- Uygulama başlat/durdur (web sitesi, API, statik site) ---
+async function loadAppStatus() {
+  const el = document.getElementById("app-status");
+  if (!el || !activeTaskId) return;
+  try {
+    const st = await fetchJSON(`/api/tasks/${activeTaskId}/app/status`, {}, 20000);
+    if (st.running && st.url) {
+      el.textContent = `● ${st.url}`;
+      el.dataset.url = st.url;
+      el.title = (st.command || []).join(" ") || "Uygulama çalışıyor";
+      el.classList.remove("hidden");
+    } else {
+      el.classList.add("hidden");
+      el.dataset.url = "";
+    }
+  } catch {
+    el.classList.add("hidden");
+  }
+}
+
+async function startActiveApp() {
+  if (!activeTaskId) return showToast("Önce bir görev seçin.", "err");
+  const btn = document.getElementById("btn-app-start");
+  btn.disabled = true;
+  btn.textContent = "Başlatılıyor...";
+  try {
+    const res = await fetchJSON(`/api/tasks/${activeTaskId}/app/start`, { method: "POST" }, 900000);
+    showToast(`Uygulama başladı: ${res.url || res.label || ""}`, "ok");
+    await loadAppStatus();
+  } catch (e) {
+    showToast("Uygulama başlatılamadı: " + e.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Uygulamayı Başlat";
+  }
+}
+
+async function stopActiveApp() {
+  if (!activeTaskId) return showToast("Önce bir görev seçin.", "err");
+  try {
+    const res = await fetchJSON(`/api/tasks/${activeTaskId}/app/stop`, { method: "POST" }, 60000);
+    showToast(res.stopped ? "Uygulama durduruldu." : "Çalışan uygulama bulunamadı.", "info");
+    await loadAppStatus();
+  } catch (e) {
+    showToast("Durdurulamadı: " + e.message, "err");
+  }
+}
+
+// --- Klasör yapısı & dosya önizleme ---
+let fileEntriesCache = [];
+
+function fmtBytes(n) {
+  if (!n) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+
+async function loadFileTree() {
+  if (!activeTaskId) return;
+  const host = document.getElementById("file-tree");
+  try {
+    const res = await fetchJSON(`/api/tasks/${activeTaskId}/files`, {}, 30000);
+    fileEntriesCache = res.entries || [];
+    renderFileTree();
+  } catch (e) {
+    if (host) host.innerHTML = `<div class="p-2 text-[11px] text-amber-300">Klasör yapısı alınamadı: ${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function renderFileTree() {
+  const host = document.getElementById("file-tree");
+  if (!host) return;
+  const filter = (document.getElementById("file-filter")?.value || "").toLowerCase().trim();
+  const items = fileEntriesCache.filter((e) => !filter || e.path.toLowerCase().includes(filter));
+  if (!items.length) {
+    host.innerHTML = '<div class="p-2 text-[11px] text-zinc-500">Dosya yok.</div>';
+    return;
+  }
+  host.innerHTML = items
+    .map((e) => {
+      const indent = Math.max(0, (e.depth || 1) - 1) * 14;
+      const icon = e.type === "dir" ? "📁" : "📄";
+      const size = e.type === "file" ? `<span class="ml-auto text-[10px] text-zinc-500">${fmtBytes(e.size)}</span>` : "";
+      return `<button data-file-path="${escapeHtml(e.path)}" data-file-type="${e.type}" style="padding-left:${indent + 8}px" class="w-full flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/5 text-left text-[11px] font-mono ${
+        e.type === "dir" ? "text-sky-300" : "text-zinc-300"
+      }"><span>${icon}</span><span class="truncate">${escapeHtml(e.name)}</span>${size}</button>`;
+    })
+    .join("");
+  host.querySelectorAll("[data-file-path]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const path = btn.dataset.filePath;
+      if (btn.dataset.fileType === "dir") {
+        const filterEl = document.getElementById("file-filter");
+        if (filterEl) {
+          filterEl.value = path + "/";
+          renderFileTree();
+        }
+      } else {
+        previewWorkspaceFile(path);
+      }
+    })
+  );
+}
+
+async function previewWorkspaceFile(path) {
+  const pre = document.getElementById("file-preview");
+  if (!pre) return;
+  pre.textContent = "Yükleniyor...";
+  try {
+    const res = await fetchJSON(`/api/tasks/${activeTaskId}/files?path=${encodeURIComponent(path)}`, {}, 30000);
+    pre.textContent = res.binary
+      ? `(ikili dosya: ${path} • ${fmtBytes(res.size)})`
+      : res.content || "(boş dosya)";
+  } catch (e) {
+    pre.textContent = "Okunamadı: " + e.message;
+  }
 }
 
 async function rememberGoalInProject(proj, goal) {
@@ -1226,6 +1360,16 @@ document.getElementById("btn-stop").addEventListener("click", async () => {
   await fetchJSON(`/api/tasks/${activeTaskId}/stop`, { method: "POST" });
   loadTasks();
 });
+
+on("btn-app-start", "click", startActiveApp);
+on("btn-app-stop", "click", stopActiveApp);
+on("app-status", "click", () => {
+  const el = document.getElementById("app-status");
+  const url = el && el.dataset.url;
+  if (url) window.open(url, "_blank");
+});
+on("btn-refresh-files", "click", loadFileTree);
+on("file-filter", "input", renderFileTree);
 
 document.getElementById("btn-advisor").addEventListener("click", async () => {
   if (!activeTaskId) return;
