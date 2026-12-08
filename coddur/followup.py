@@ -99,12 +99,37 @@ def recover_pending_followups(
     store: TaskStore,
     default_profile: str,
     limit: int = 200,
+    max_followups: int = 1,
 ) -> int:
-    """Sunucu açılışında bitmiş görevlerdeki işlenmemiş talimatları kurtarır."""
+    """Sunucu açılışında bitmiş görevlerdeki işlenmemiş talimatları kurtarır.
+
+    En yeni görev önce gelir; tek seferde en fazla `max_followups` zincir başlatılır.
+    Daha eski yarım talimatlar her açılışta yeniden görev doğurmasın diye tüketildi
+    işaretlenir ve loglanır (arayüzden istenirse yeniden gönderilebilir).
+    """
     created = 0
     for task in store.list_tasks(limit=limit):
         if task.get("status") not in FINISHED_STATUSES:
             continue
-        if create_followup_if_needed(store, task, default_profile):
-            created += 1
+        has_pending = bool(pending_user_prompts(task))
+        meta = task.get("metadata") or {}
+        has_repeat = int(meta.get("repeat_left") or 0) > 0
+        if not has_pending and not has_repeat:
+            continue
+
+        if created < max_followups:
+            if create_followup_if_needed(store, task, default_profile):
+                created += 1
+            continue
+
+        if has_pending:
+            store.update_task_metadata(
+                str(task["id"]),
+                {"consumed_user_prompts": len(meta.get("user_prompts") or [])},
+            )
+            store.append_log(
+                str(task["id"]),
+                "[followup] Daha yeni bir devam görevi olduğu için bu eski ek talimat "
+                "otomatik başlatılmadı; istersen arayüzden yeniden gönder.",
+            )
     return created

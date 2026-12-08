@@ -1006,3 +1006,29 @@ def test_mailbox_and_delegate_regressions_are_wired() -> None:
     assert "delegate" in roles
     assert "verifier" in roles
     assert "mcp" in roles
+
+
+def test_recover_pending_followups_caps_and_marks_older(tmp_path: Path) -> None:
+    from coddur.followup import recover_pending_followups
+
+    store = TaskStore(tmp_path / "t.db")
+    older = store.create_task(
+        goal="eski iş",
+        profile="p",
+        workspace=str(tmp_path / "ws"),
+        metadata={"mode": "pipeline", "user_prompts": [{"prompt": "eski talimat"}], "consumed_user_prompts": 0},
+    )
+    newer = store.create_task(
+        goal="yeni iş",
+        profile="p",
+        workspace=str(tmp_path / "ws"),
+        metadata={"mode": "pipeline", "user_prompts": [{"prompt": "yeni talimat"}], "consumed_user_prompts": 0},
+    )
+    store.update_status(older["id"], "failed")
+    store.update_status(newer["id"], "failed")
+
+    assert recover_pending_followups(store, "p", max_followups=1) == 1
+    goals = [t["goal"] for t in store.list_tasks()]
+    assert any("yeni talimat" in g for g in goals)
+    assert not any("eski talimat" in g for g in goals)
+    assert store.get_task(older["id"])["metadata"]["consumed_user_prompts"] == 1
