@@ -1314,7 +1314,11 @@ async function loadImageStatus() {
     const setBadge = (id, m) => {
       const el = document.getElementById(id);
       if (!el) return;
-      el.textContent = m.ready ? `● HAZIR (${m.size_gb} GB)${m.fallback ? " • yedek" : ""}` : "Model yok";
+      el.textContent = m.ready
+        ? `● HAZIR (${m.size_gb} GB)${m.fallback ? " • yedek" : ""}`
+        : st.install_running
+        ? "İndiriliyor..."
+        : "Model yok";
       el.title = m.name || "";
       el.className = m.ready
         ? "text-xs font-mono px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
@@ -1358,11 +1362,19 @@ async function loadImageStatus() {
           .join("");
       }
     }
+
+    // İndirme sürüyorsa durum sayfasını otomatik tazele (kullanıcı yenilemek zorunda kalmasın).
+    if (st.install_running) {
+      clearTimeout(window._imgPollTimer);
+      window._imgPollTimer = setTimeout(() => {
+        window._imgPollTimer = null;
+        loadImageStatus();
+      }, 8000);
+    }
   } catch (e) {
     console.error("image status err:", e);
   }
 }
-
 on("btn-refresh-img", "click", loadImageStatus);
 on("btn-install-img", "click", async () => {
   if (!confirm("Görsel modelleri (FLUX + sansürsüz checkpoint) indirilsin mi? Bu işlem uzun sürebilir ve arka planda devam eder.")) return;
@@ -1398,6 +1410,7 @@ on("btn-gen-img", "click", async () => {
     alert(`Görsel üretildi (${Math.round(res.duration_ms / 1000)} sn • ${res.model}): ${res.filename}`);
     await loadImageStatus();
   } catch (e) {
+    await loadImageStatus();
     alert("Görsel üretim hatası: " + e.message);
   } finally {
     btn.disabled = false;

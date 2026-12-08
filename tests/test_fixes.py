@@ -117,6 +117,25 @@ def test_normal_mode_falls_back_to_uncensored_checkpoint(tmp_path: Path, monkeyp
     # Belirli model isteği ada göre çözülür.
     explicit = image_gen.resolve_image_model("normal", "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors")
     assert explicit is not None and explicit["id"].startswith("Juggernaut")
+    assert "install_running" in image_gen.get_image_status()
+
+
+def test_missing_models_auto_start_install_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_gen, "_on_windows", lambda: True)
+    monkeypatch.setattr(image_gen, "find_sd_binary", lambda: None)
+    monkeypatch.setattr(image_gen, "install_in_progress", lambda: False)
+    started: list[bool] = []
+    monkeypatch.setattr(
+        image_gen,
+        "install_image_models",
+        lambda: started.append(True) or {"started": True, "message": "Model indirmesi arka planda başlatıldı."},
+    )
+
+    with pytest.raises(RuntimeError) as exc:
+        image_gen.generate_image("test")
+
+    assert started == [True]
+    assert "başlatıldı" in str(exc.value)
 
 
 def test_aider_command_receives_chat_files() -> None:

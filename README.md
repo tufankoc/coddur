@@ -25,6 +25,7 @@ RTX 5060 (8 GB VRAM) + LM Studio + NVIDIA NIM ücretsiz bulut + Aider tabanlı h
 - `models/image/` altındaki **tüm** modeller taranır: FLUX.1-schnell bileşenleri ve tek dosyalık SDXL/SD checkpoint'leri (`.safetensors`, `.ckpt`, `.gguf`).
 - **Normal mod** FLUX kuruluysa onu kullanır; değilse elinizdeki ilk checkpoint'e (sansürsüz modeller dahil) otomatik düşer. **Sansürsüz mod** önce sansürsüz olarak işaretlenen modelleri seçer. Arayüzden belirli bir model de seçebilirsiniz.
 - Windows 5060 PC'de **Modelleri Kur / İndir** düğmesi `scripts/install_image_models.ps1` betiğini arka planda başlatır; kendi model URL'lerinizi betikteki `$ExtraModels` listesine ekleyebilirsiniz.
+- **Otomatik indirme:** Üretim başlatıldığında motor veya model eksikse Windows'ta indirme kendiliğinden arka planda başlar (çift indirme engellenir); durum sayfası ilerlemeyi otomatik tazeler.
 - Windows PC kapalıyken görsel üretimi bu makinede kurulu motor varsa yerelde denenir; yoksa net bir hata döner.
 
 ## Proje Gereklilikleri ile Otonom Çalışma

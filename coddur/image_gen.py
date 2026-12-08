@@ -60,6 +60,17 @@ UNCENSORED_MARKERS = (
 # Tek dosyalık checkpoint'te adım/cfg ipuçları (hızlı modeller 6 adımda biter).
 FAST_MODEL_MARKERS = ("turbo", "lightning", "lcm", "hyper", "dmd2", "lcm-lora")
 
+# Arka planda süren model kurulumu (çift indirmeyi engellemek için).
+_INSTALL_PROC: Optional[subprocess.Popen] = None
+
+
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
+def install_in_progress() -> bool:
+    return _INSTALL_PROC is not None and _INSTALL_PROC.poll() is None
+
 
 def find_sd_binary() -> Optional[Path]:
     for name in ("sd-cli.exe", "sd.exe", "sd-cli", "sd"):
@@ -186,6 +197,7 @@ def get_image_status() -> Dict[str, Any]:
     return {
         "engine_ready": sd_bin is not None,
         "engine_bin": str(sd_bin) if sd_bin else None,
+        "install_running": install_in_progress(),
         "models": {
             "normal": _summary(normal, "FLUX.1-schnell (Q4_K_S)"),
             "uncensored": _summary(uncensored, "Sansürsüz Checkpoint"),
@@ -274,6 +286,34 @@ def build_sd_command(
     return cmd
 
 
+def missing_image_assets() -> List[str]:
+    """Üretim için eksik olan motor/model parçalarını döndürür."""
+    missing: List[str] = []
+    if find_sd_binary() is None:
+        missing.append("stable-diffusion.cpp motoru (sd-cli)")
+    if not scan_image_models():
+        missing.append("görsel modeller")
+    return missing
+
+
+def auto_install_if_missing() -> str:
+    """Eksik model/motor varsa (Windows'ta) indirmeyi arka planda otomatik başlatır.
+
+    Dönüş: kullanıcıya gösterilecek kısa mesaj (boşsa otomatik indirme yapılamadı).
+    """
+    if not missing_image_assets():
+        return ""
+    if not _on_windows():
+        return ""
+    if install_in_progress():
+        return "Model indirmesi zaten arka planda sürüyor; bitince 'Durumu Yenile' ile kontrol edin."
+    try:
+        result = install_image_models()
+    except Exception as exc:
+        return f"Otomatik indirme başlatılamadı: {exc}"
+    return str(result.get("message") or "Model indirmesi arka planda başlatıldı.")
+
+
 def generate_image(
     prompt: str,
     mode: ImageMode = "normal",
@@ -286,11 +326,19 @@ def generate_image(
 ) -> Dict[str, Any]:
     sd_bin = find_sd_binary()
     if not sd_bin:
-        raise RuntimeError("stable-diffusion.cpp (`sd-cli.exe`) henüz kurulmamış veya indirme devam ediyor.")
+        hint = auto_install_if_missing()
+        raise RuntimeError(
+            "stable-diffusion.cpp (`sd-cli.exe`) henüz kurulmamış."
+            + (f" {hint}" if hint else " `scripts/install_image_models.ps1` ile indirin.")
+        )
 
     entry = resolve_image_model(mode, model_id)
     if entry is None:
-        raise RuntimeError("Hiç görsel modeli kurulu değil. Önce modelleri indirin.")
+        hint = auto_install_if_missing()
+        raise RuntimeError(
+            "Hiç görsel modeli kurulu değil."
+            + (f" {hint}" if hint else " Önce modelleri indirin.")
+        )
 
     if unload_llm_first:
         try:
@@ -333,13 +381,16 @@ def generate_image(
 
 def install_image_models() -> Dict[str, Any]:
     """Windows'ta model indirme/kurulum betiğini arka planda başlatır."""
-    if os.name != "nt":
+    global _INSTALL_PROC
+    if not _on_windows():
         raise RuntimeError("Görsel model kurulumu yalnızca Windows 5060 PC'de (PowerShell) çalışır.")
+    if install_in_progress():
+        return {"started": False, "message": "Model indirmesi zaten arka planda sürüyor."}
     if not INSTALL_SCRIPT.exists():
         raise RuntimeError(f"Kurulum betiği bulunamadı: {INSTALL_SCRIPT}")
     DEFAULT_DATA_DIR.mkdir(parents=True, exist_ok=True)
     creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    proc = subprocess.Popen(
+    _INSTALL_PROC = subprocess.Popen(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(INSTALL_SCRIPT)],
         cwd=str(ROOT_DIR),
         stdout=subprocess.DEVNULL,
@@ -348,6 +399,6 @@ def install_image_models() -> Dict[str, Any]:
     )
     return {
         "started": True,
-        "pid": proc.pid,
+        "pid": _INSTALL_PROC.pid,
         "message": "Görsel model kurulumu arka planda başladı. İlerlemeyi 'Kurulum Logu'ndan izleyin.",
     }
