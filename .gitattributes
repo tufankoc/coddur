@@ -1,0 +1,7 @@
+# Windows toplu iş dosyaları cmd.exe için CRLF kalmalı; checkout sırasında bozulmasın.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Unix kabuk betikleri LF kalmalı.
+*.sh text eol=lf
+start_mac.sh text eol=lf

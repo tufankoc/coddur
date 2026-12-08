@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -19,8 +20,8 @@ from coddur.config import (
     ROOT_DIR,
     load_config,
 )
-from coddur.engine import PipelineEngine
-from coddur.image_gen import GENERATED_DIR, generate_image, get_image_status
+from coddur.engine import PipelineEngine, recover_stale_tasks
+from coddur.image_gen import GENERATED_DIR, generate_image, get_image_status, install_image_models
 from coddur.orchestrator import CoddurOrchestrator, build_external_advisor_packet
 from coddur.pipeline import (
     apply_preset,
@@ -82,7 +83,8 @@ class LMSettingsRequest(BaseModel):
 
 class ImageGenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=2)
-    mode: str = "normal"  # "normal" (FLUX.1-schnell) | "uncensored" (Juggernaut-XL)
+    mode: str = "normal"  # "auto" | "normal" (FLUX.1-schnell) | "uncensored"
+    model: str = ""  # isteğe bağlı: models/image altındaki belirli dosya adı
     width: int = 1024
     height: int = 1024
     negative_prompt: str = ""
@@ -123,15 +125,7 @@ def create_app() -> FastAPI:
     windows_node = WindowsNodeController()
     ws_clients: Dict[str, Set[WebSocket]] = {}
     active_worker_ref: Dict[str, Optional[asyncio.Task[Any]]] = {"task": None}
-
-    # Önceki oturumdan 'running' kalmış hayalet (zombie) görevleri temizle ki kuyruk kilitlenmesin
-    for stale in store.list_tasks(limit=100):
-        if stale.get("status") == "running":
-            store.update_status(stale["id"], "stopped")
-            store.append_log(
-                stale["id"],
-                "Önceki sunucu oturumu kapandığı için yarım kalan görev durduruldu.",
-            )
+    launched_task_ids: Set[str] = set()
 
     async def _win_get(path: str, timeout: float = 3.5) -> Optional[Dict[str, Any]]:
         if os.name == "nt":
@@ -157,7 +151,7 @@ def create_app() -> FastAPI:
             return None
         return None
 
-    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.3.0")
+    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.4.0")
     app.state.config = config
     app.state.store = store
     app.state.orchestrator = orchestrator
@@ -189,28 +183,63 @@ def create_app() -> FastAPI:
         return worker is not None and not worker.done()
 
     def _launch_local_task(task: Dict[str, Any]) -> None:
+        task_id = str(task.get("id") or "")
+        if not task_id or task_id in launched_task_ids:
+            return
+        # Aynı anda tek zincir çalışsın: aktif bir koşucu varsa yeni görev kuyrukta bekler.
+        if launched_task_ids:
+            return
+        fresh = store.get_task(task_id)
+        if not fresh or fresh["status"] not in ("queued", "interrupted"):
+            return
+
+        launched_task_ids.add(task_id)
+
         async def _run_and_drain_queue(first_task: Dict[str, Any]) -> None:
             current: Optional[Dict[str, Any]] = first_task
             try:
                 while current:
-                    mode = current.get("metadata", {}).get("mode", "pipeline")
-                    if mode == "single_aider":
-                        await orchestrator.run_task(
-                            current["id"],
-                            on_log=lambda line, tid=current["id"]: broadcast(tid, line),
-                        )
-                    else:
-                        await engine.run_pipeline_task(
-                            current["id"],
-                            on_log=lambda line, tid=current["id"]: broadcast(tid, line),
-                        )
-                    # Bitince kuyrukta ("queued") bekleyen sıradaki görev varsa otomatik başlat
+                    current_id = str(current["id"])
+                    try:
+                        mode = current.get("metadata", {}).get("mode", "pipeline")
+                        if mode == "single_aider":
+                            await orchestrator.run_task(
+                                current_id,
+                                on_log=lambda line, tid=current_id: broadcast(tid, line),
+                            )
+                        else:
+                            await engine.run_pipeline_task(
+                                current_id,
+                                on_log=lambda line, tid=current_id: broadcast(tid, line),
+                            )
+                    except Exception as exc:
+                        store.append_log(current_id, f"[queue] Görev çöktü: {type(exc).__name__}: {exc}")
+                        store.update_status(current_id, "failed", current_stage="queue-error")
+                    finally:
+                        launched_task_ids.discard(current_id)
+                    # Bitince kuyrukta ("queued") bekleyen sıradaki görevi otomatik başlat
                     queued = [t for t in reversed(store.list_tasks(limit=30)) if t["status"] == "queued"]
                     current = queued[0] if queued else None
+                    if current:
+                        if str(current["id"]) in launched_task_ids:
+                            current = None
+                        else:
+                            launched_task_ids.add(str(current["id"]))
             finally:
                 active_worker_ref["task"] = None
 
         active_worker_ref["task"] = asyncio.create_task(_run_and_drain_queue(task))
+
+    @app.on_event("startup")
+    async def _startup_recovery() -> None:
+        """Sunucu her açıldığında yarıda kalmış görevleri kurtar ve kuyruğu sürdür."""
+        recovered = recover_stale_tasks(store)
+        if recovered:
+            print(f"[coddur] {recovered} yarıda kalmış görev 'interrupted' olarak işaretlendi.")
+        queued = [t for t in reversed(store.list_tasks(limit=100)) if t["status"] == "queued"]
+        if queued:
+            print(f"[coddur] Kuyrukta bekleyen görev yeniden başlatılıyor: {queued[0]['id']}")
+            _launch_local_task(queued[0])
 
     provider_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
 
@@ -413,15 +442,31 @@ def create_app() -> FastAPI:
 
     @app.post("/api/images/generate")
     async def images_generate(req: ImageGenerateRequest) -> dict:
+        mode = req.mode if req.mode in ("auto", "normal", "uncensored") else "normal"
         if os.name != "nt":
+            # Windows PC açıksa üretimi oraya ilet; kapalıysa bu makinede denemek için hızlı kontrol
+            remote_ok = False
             try:
-                return await asyncio.to_thread(
-                    windows_node.forward_task, "/api/images/generate", req.model_dump(), 320.0
+                async with httpx.AsyncClient(timeout=3.0) as client:
+                    r = await client.get(f"{windows_node.coddur_url}/api/health")
+                    remote_ok = r.status_code == 200
+            except Exception:
+                remote_ok = False
+            if remote_ok:
+                try:
+                    return await asyncio.to_thread(
+                        windows_node.forward_task, "/api/images/generate", req.model_dump(), 320.0
+                    )
+                except Exception as exc:
+                    raise HTTPException(status_code=502, detail=f"Windows 5060 görsel üretim hatası: {exc}") from exc
+            local_status = await asyncio.to_thread(get_image_status)
+            if not local_status.get("engine_ready"):
+                raise HTTPException(
+                    status_code=503,
+                    detail="Windows 5060 PC erişilemiyor ve bu makinede görsel motoru kurulu değil. "
+                    "PC açıldığında tekrar deneyin.",
                 )
-            except Exception as exc:
-                raise HTTPException(status_code=502, detail=f"Windows 5060 görsel üretim hatası: {exc}") from exc
         try:
-            mode = "uncensored" if req.mode == "uncensored" else "normal"
             return await asyncio.to_thread(
                 generate_image,
                 req.prompt,
@@ -431,7 +476,24 @@ def create_app() -> FastAPI:
                 req.negative_prompt,
                 None,
                 req.unload_llm_first,
+                req.model or None,
             )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/images/install")
+    async def images_install(target: str = "auto") -> dict:
+        if target != "local" and os.name != "nt":
+            try:
+                return await asyncio.to_thread(
+                    windows_node.forward_task, "/api/images/install?target=local", {}, 20.0
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502, detail=f"Windows 5060 görsel model kurulumu başlatılamadı: {exc}"
+                ) from exc
+        try:
+            return await asyncio.to_thread(install_image_models)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 

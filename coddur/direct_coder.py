@@ -194,6 +194,12 @@ def apply_file_blocks(workspace: Path, blocks: Iterable[Tuple[str, str]]) -> Lis
         except ValueError:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            try:
+                if target.read_text(encoding="utf-8", errors="replace") == content:
+                    continue
+            except OSError:
+                pass
         target.write_text(content, encoding="utf-8")
         written.append(rel)
     return written
@@ -201,6 +207,19 @@ def apply_file_blocks(workspace: Path, blocks: Iterable[Tuple[str, str]]) -> Lis
 
 class NoFileBlocks(ProviderError):
     """Model yanıtı geçerli dosya bloğu içermediğinde fırlatılır."""
+
+
+def _reject_truncated_reply(reply: str) -> None:
+    """Yarım kalmış (kapanmamış kod bloğu olan) yanıtı diske yazmadan reddeder.
+
+    `max_tokens` sınırına takılan modeller yarım dosya içeriği üretebiliyor;
+    bunu diske yazmak mevcut dosyayı bozardı.
+    """
+    if reply.count("```") % 2 != 0:
+        raise ProviderError(
+            "Model yanıtı yarım kaldı (kapanmamış kod bloğu) — dosyalar güvenlik için yazılmadı. "
+            "max_tokens değerini artırın veya görevi daha küçük parçalara bölün."
+        )
 
 
 DIRECT_SYSTEM_PROMPT = (
@@ -271,6 +290,7 @@ async def direct_edit(
         max_tokens=max_tokens or provider.max_output_tokens,
         extra_body=extra_body or None,
     )
+    _reject_truncated_reply(reply)
     blocks = parse_file_blocks(reply)
     if not blocks:
         # Tek seferlik onarım turu: model formatı kaçırdıysa net biçimde tekrar iste.
@@ -294,6 +314,7 @@ async def direct_edit(
             max_tokens=max_tokens or provider.max_output_tokens,
             extra_body=extra_body or None,
         )
+        _reject_truncated_reply(reply)
         if "NO_CHANGES" in reply.upper() and not parse_file_blocks(reply):
             return reply, []
         blocks = parse_file_blocks(reply)
@@ -305,5 +326,6 @@ async def direct_edit(
         )
     written = apply_file_blocks(workspace, blocks)
     if not written:
-        raise NoFileBlocks(f"{provider.label}/{model}: geçerli dosya yolu bulunamadı.")
+        # Bloklar geçerliydi ama içerik mevcut dosyalarla birebir aynı: değişiklik yok.
+        return reply, []
     return reply, written

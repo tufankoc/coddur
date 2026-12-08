@@ -7,8 +7,8 @@ __pycache__/
 !.aider.model.metadata.json
 data/
 workspaces/
-tools/
 models/
+tools/
 .env
 .DS_Store
 *.db

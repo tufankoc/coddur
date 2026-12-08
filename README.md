@@ -12,6 +12,21 @@ RTX 5060 (8 GB VRAM) + LM Studio + NVIDIA NIM ücretsiz bulut + Aider tabanlı h
 - **Kontrol Paneli (FastAPI + PWA):** `0.0.0.0:8420` portunda çalışır. Proje gerekliliklerini girip tek tıkla otonom zinciri başlatabilirsiniz.
 - **Depolama:** Yerel SQLite (`data/coddur.db`). API anahtarları `data/secrets.json` (0600) içinde tutulur, git'e girmez.
 
+## Çıktı & Güvenilirlik
+
+- **Üretilen kod kaybolmaz:** Görev izole bir git worktree'de çalışır; bitince tüm değişiklikler commit'lenir ve ana çalışma dizinine geri birleştirilir. Birleştirme çakışırsa çıktı `coddur/<görevid>` dalında korunur ve arayüzde yolu bildirilir.
+- **Görünür çıktı:** Her görev sonunda `.coddur/reports/<görevid>.md` raporu yazılır (tamamlanan TODO'lar, commit'ler, diff özeti, test çıktısı) ve Savaş Odası'na "Nihai Görev Raporu" olarak düşer.
+- **Sahte başarı engeli:** Kodlayıcı çalıştığı halde tek bir dosya bile değişmediyse "testler geçti" olsa bile görev tamamlanmış sayılmaz.
+- **Yeniden başlatmaya dayanıklı:** Sunucu kapanıp açıldığında yarıda kalmış görevler `interrupted` olarak işaretlenir (sonsuza dek "çalışıyor" görünmez) ve kuyruktaki görev otomatik sürdürülür.
+- **Log şişmesi yok:** Görev başına son 2000 log satırı tutulur; tam ajan konuşmaları ayrı tabloda saklanır.
+
+## Görsel Üretici (Text-to-Image)
+
+- `models/image/` altındaki **tüm** modeller taranır: FLUX.1-schnell bileşenleri ve tek dosyalık SDXL/SD checkpoint'leri (`.safetensors`, `.ckpt`, `.gguf`).
+- **Normal mod** FLUX kuruluysa onu kullanır; değilse elinizdeki ilk checkpoint'e (sansürsüz modeller dahil) otomatik düşer. **Sansürsüz mod** önce sansürsüz olarak işaretlenen modelleri seçer. Arayüzden belirli bir model de seçebilirsiniz.
+- Windows 5060 PC'de **Modelleri Kur / İndir** düğmesi `scripts/install_image_models.ps1` betiğini arka planda başlatır; kendi model URL'lerinizi betikteki `$ExtraModels` listesine ekleyebilirsiniz.
+- Windows PC kapalıyken görsel üretimi bu makinede kurulu motor varsa yerelde denenir; yoksa net bir hata döner.
+
 ## Proje Gereklilikleri ile Otonom Çalışma
 
 1. **+ Yeni Proje** → “Proje Gereklilikleri” alanına maddeleri yazın (ör. `- JWT giriş`, `- pytest testleri`, `- aylık özet grafiği`).
@@ -45,9 +60,12 @@ uv sync --extra dev
 # Mac / Linux
 ./scripts/start_mac.sh
 
-# Windows 5060 PC
+# Windows 5060 PC (çift tık: scripts\Coddur_Baslat.bat)
 scripts\start_windows.bat
 ```
+
+Windows'ta `uv` yoksa `.venv\Scripts\python.exe -m coddur` geri dönüşü kullanılır (`coddur/__main__.py`).
+`.bat` dosyaları `.gitattributes` sayesinde her zaman CRLF olarak checkout edilir.
 
 Sunucu açıldığında:
 - Yerel: `http://127.0.0.1:8420`

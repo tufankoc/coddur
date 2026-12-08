@@ -1,3 +1,3 @@
 """Coddur — 5060 + LM Studio + Aider hibrit yerel orkestratör."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

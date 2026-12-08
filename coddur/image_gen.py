@@ -2,11 +2,16 @@ from __future__ import annotations
 
 """Yerel RTX 5060 (8 GB VRAM) Text-to-Image Motoru (stable-diffusion.cpp).
 
-İki yerel model desteklenir:
-  - normal:     FLUX.1-schnell (GGUF Q4_K_S + T5-Q4 + CLIP-L + VAE) — 4 adım, hızlı web/UI/tipografi
-  - uncensored: Juggernaut-XL v9 (.safetensors, sıfır safety checker) — 20 adım, tam özgür üretim
+Model yönetimi esnektir: `models/image/` altında ne varsa taranır.
+  - FLUX.1-schnell (GGUF Q4_K_S + T5-Q4 + CLIP-L + VAE)  → hızlı web/UI/tipografi
+  - Tek dosyalık SDXL/SD checkpoint'leri (.safetensors/.ckpt/.gguf) → sansürsüz
+    modeller dahil her şey; `uncensored` modda önce sansürsüz olanlar seçilir.
+
+"normal" modda FLUX kurulu değilse eldeki sansürsüz checkpoint'e otomatik düşer;
+böylece hangi model indirilmiş olursa olsun üretim çalışır.
 """
 
+import os
 import shutil
 import subprocess
 import time
@@ -17,12 +22,13 @@ from typing import Any, Dict, List, Literal, Optional
 from coddur.config import DEFAULT_DATA_DIR, ROOT_DIR
 from coddur.lmstudio import LMStudioBridge
 
-ImageMode = Literal["normal", "uncensored"]
+ImageMode = Literal["auto", "normal", "uncensored"]
 
 TOOLS_DIR = ROOT_DIR / "tools" / "sdcpp"
 MODELS_DIR = ROOT_DIR / "models" / "image"
 GENERATED_DIR = DEFAULT_DATA_DIR / "generated_images"
 INSTALL_LOG = DEFAULT_DATA_DIR / "image_install.log"
+INSTALL_SCRIPT = ROOT_DIR / "scripts" / "install_image_models.ps1"
 
 FLUX_FILES = [
     "flux1-schnell-Q4_K_S.gguf",
@@ -30,7 +36,29 @@ FLUX_FILES = [
     "clip_l.safetensors",
     "ae.safetensors",
 ]
+FLUX_COMPONENT_NAMES = set(FLUX_FILES)
 JUGGERNAUT_FILE = "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors"
+
+CHECKPOINT_EXTS = {".safetensors", ".ckpt", ".gguf"}
+
+# Dosya adında bu izler varsa model "sansürsüz" kabul edilir (sıralamada öne geçer).
+UNCENSORED_MARKERS = (
+    "uncensored",
+    "heretic",
+    "abliterated",
+    "nsfw",
+    "juggernaut",
+    "pony",
+    "realvis",
+    "realistic",
+    "photo",
+    "dreamshaper",
+    "illustrious",
+    "noobai",
+)
+
+# Tek dosyalık checkpoint'te adım/cfg ipuçları (hızlı modeller 6 adımda biter).
+FAST_MODEL_MARKERS = ("turbo", "lightning", "lcm", "hyper", "dmd2", "lcm-lora")
 
 
 def find_sd_binary() -> Optional[Path]:
@@ -49,11 +77,91 @@ def _file_gb(path: Path) -> float:
     return round(path.stat().st_size / (1024**3), 2) if path.exists() else 0.0
 
 
+def _flux_ready() -> bool:
+    return all(
+        (MODELS_DIR / f).exists() and (MODELS_DIR / f).stat().st_size > 100_000_000
+        for f in FLUX_FILES
+    )
+
+
+def is_uncensored_model(name: str) -> bool:
+    lowered = name.lower()
+    return any(marker in lowered for marker in UNCENSORED_MARKERS)
+
+
+def scan_image_models() -> List[Dict[str, Any]]:
+    """`models/image/` altında gerçekten kullanılabilir tüm görsel modelleri listeler."""
+    models: List[Dict[str, Any]] = []
+
+    if _flux_ready():
+        models.append(
+            {
+                "id": "flux-schnell",
+                "name": "FLUX.1-schnell (Q4_K_S)",
+                "kind": "flux",
+                "uncensored": False,
+                "ready": True,
+                "size_gb": round(sum(_file_gb(MODELS_DIR / f) for f in FLUX_FILES), 2),
+                "path": str(MODELS_DIR / FLUX_FILES[0]),
+            }
+        )
+
+    if MODELS_DIR.exists():
+        for path in sorted(MODELS_DIR.iterdir()):
+            if not path.is_file() or path.suffix.lower() not in CHECKPOINT_EXTS:
+                continue
+            # FLUX'un parçaları (VAE, CLIP-L, T5, diffusion gguf) checkpoint değildir.
+            if path.name in FLUX_COMPONENT_NAMES or path.name.startswith(("t5-", "flux1-")):
+                continue
+            size_gb = _file_gb(path)
+            if size_gb <= 0.05:  # yarım kalmış indirme
+                continue
+            models.append(
+                {
+                    "id": path.name,
+                    "name": path.stem,
+                    "kind": "checkpoint",
+                    "uncensored": is_uncensored_model(path.name),
+                    "ready": True,
+                    "size_gb": size_gb,
+                    "path": str(path),
+                }
+            )
+    return models
+
+
+def resolve_image_model(mode: str = "auto", model_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Moda göre en uygun kurulu modeli seçer; normal modda sansürsüze düşebilir."""
+    models = scan_image_models()
+    if not models:
+        return None
+
+    if model_id:
+        wanted = model_id.strip().lower()
+        match = next(
+            (m for m in models if m["id"].lower() == wanted or m["name"].lower() == wanted),
+            None,
+        )
+        if match:
+            return match
+
+    flux = next((m for m in models if m["kind"] == "flux"), None)
+    uncensored = next((m for m in models if m["uncensored"]), None)
+    checkpoint = next((m for m in models if m["kind"] == "checkpoint"), None)
+
+    if mode == "normal":
+        return flux or checkpoint or models[0]
+    if mode == "uncensored":
+        return uncensored or checkpoint or flux or models[0]
+    # auto
+    return flux or uncensored or models[0]
+
+
 def get_image_status() -> Dict[str, Any]:
     sd_bin = find_sd_binary()
-    flux_ready = all((MODELS_DIR / f).exists() and (MODELS_DIR / f).stat().st_size > 100_000_000 for f in FLUX_FILES)
-    jugg_path = MODELS_DIR / JUGGERNAUT_FILE
-    jugg_ready = jugg_path.exists() and jugg_path.stat().st_size > 1_000_000_000
+    available = scan_image_models()
+    normal = resolve_image_model("normal")
+    uncensored = resolve_image_model("uncensored")
 
     log_tail: List[str] = []
     if INSTALL_LOG.exists():
@@ -64,20 +172,24 @@ def get_image_status() -> Dict[str, Any]:
         for p in sorted(GENERATED_DIR.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)[:24]:
             images.append({"filename": p.name, "size_kb": round(p.stat().st_size / 1024, 1)})
 
+    def _summary(entry: Optional[Dict[str, Any]], label: str) -> Dict[str, Any]:
+        if entry is None:
+            return {"name": label, "ready": False, "size_gb": 0.0, "id": None, "fallback": False}
+        return {
+            "name": entry["name"],
+            "ready": True,
+            "size_gb": entry["size_gb"],
+            "id": entry["id"],
+            "fallback": entry["kind"] != "flux",
+        }
+
     return {
         "engine_ready": sd_bin is not None,
         "engine_bin": str(sd_bin) if sd_bin else None,
         "models": {
-            "normal": {
-                "name": "FLUX.1-schnell (Q4_K_S)",
-                "ready": flux_ready,
-                "size_gb": round(sum(_file_gb(MODELS_DIR / f) for f in FLUX_FILES), 2),
-            },
-            "uncensored": {
-                "name": "Juggernaut-XL v9 (Uncensored)",
-                "ready": jugg_ready,
-                "size_gb": _file_gb(jugg_path),
-            },
+            "normal": _summary(normal, "FLUX.1-schnell (Q4_K_S)"),
+            "uncensored": _summary(uncensored, "Sansürsüz Checkpoint"),
+            "available": available,
         },
         "install_log": log_tail,
         "images": images,
@@ -92,12 +204,33 @@ def build_sd_command(
     width: int = 1024,
     height: int = 1024,
     negative_prompt: str = "",
+    model_entry: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    if mode == "uncensored":
-        cmd = [
+    entry = model_entry or resolve_image_model(mode)
+    if entry is None:
+        # Hiç model kurulu değilken de komut üretilebilsin (testler / ön izleme);
+        # generate_image() gerçek üretimden önce kurulu model olup olmadığını zaten doğrular.
+        if mode == "normal":
+            entry = {"kind": "flux", "id": "flux-schnell", "name": "FLUX.1-schnell (Q4_K_S)"}
+        else:
+            entry = {
+                "kind": "checkpoint",
+                "id": JUGGERNAUT_FILE,
+                "name": Path(JUGGERNAUT_FILE).stem,
+                "path": str(MODELS_DIR / JUGGERNAUT_FILE),
+            }
+
+    if entry["kind"] == "flux":
+        return [
             str(sd_bin),
-            "-m",
-            str(MODELS_DIR / JUGGERNAUT_FILE),
+            "--diffusion-model",
+            str(MODELS_DIR / "flux1-schnell-Q4_K_S.gguf"),
+            "--vae",
+            str(MODELS_DIR / "ae.safetensors"),
+            "--clip_l",
+            str(MODELS_DIR / "clip_l.safetensors"),
+            "--t5xxl",
+            str(MODELS_DIR / "t5-v1_1-xxl-encoder-Q4_K_M.gguf"),
             "-p",
             prompt,
             "-W",
@@ -105,27 +238,23 @@ def build_sd_command(
             "-H",
             str(height),
             "--steps",
-            "20",
+            "4",
             "--cfg-scale",
-            "6.0",
+            "1.0",
+            "--offload-to-cpu",
+            "--clip-on-cpu",
             "--vae-tiling",
             "-o",
             str(output_path),
         ]
-        if negative_prompt.strip():
-            cmd.extend(["-n", negative_prompt.strip()])
-        return cmd
 
-    return [
+    model_path = entry.get("path") or str(MODELS_DIR / entry["id"])
+    lowered = str(entry["id"]).lower()
+    fast = any(marker in lowered for marker in FAST_MODEL_MARKERS)
+    cmd = [
         str(sd_bin),
-        "--diffusion-model",
-        str(MODELS_DIR / "flux1-schnell-Q4_K_S.gguf"),
-        "--vae",
-        str(MODELS_DIR / "ae.safetensors"),
-        "--clip_l",
-        str(MODELS_DIR / "clip_l.safetensors"),
-        "--t5xxl",
-        str(MODELS_DIR / "t5-v1_1-xxl-encoder-Q4_K_M.gguf"),
+        "-m",
+        str(model_path),
         "-p",
         prompt,
         "-W",
@@ -133,15 +262,16 @@ def build_sd_command(
         "-H",
         str(height),
         "--steps",
-        "4",
+        "6" if fast else "20",
         "--cfg-scale",
-        "1.0",
-        "--offload-to-cpu",
-        "--clip-on-cpu",
+        "2.0" if fast else "6.0",
         "--vae-tiling",
         "-o",
         str(output_path),
     ]
+    if negative_prompt.strip():
+        cmd.extend(["-n", negative_prompt.strip()])
+    return cmd
 
 
 def generate_image(
@@ -152,17 +282,21 @@ def generate_image(
     negative_prompt: str = "",
     output_dir: Optional[Path] = None,
     unload_llm_first: bool = True,
+    model_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     sd_bin = find_sd_binary()
     if not sd_bin:
         raise RuntimeError("stable-diffusion.cpp (`sd-cli.exe`) henüz kurulmamış veya indirme devam ediyor.")
 
-    status = get_image_status()
-    if not status["models"][mode]["ready"]:
-        raise RuntimeError(f"Seçili görsel modeli ({status['models'][mode]['name']}) henüz inmemiş.")
+    entry = resolve_image_model(mode, model_id)
+    if entry is None:
+        raise RuntimeError("Hiç görsel modeli kurulu değil. Önce modelleri indirin.")
 
     if unload_llm_first:
-        LMStudioBridge().unload_model(None)
+        try:
+            LMStudioBridge().unload_model(None)
+        except Exception:
+            pass  # LM Studio kapalıysa görsel üretimi yine de denenir
 
     out_dir = output_dir or GENERATED_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -177,9 +311,10 @@ def generate_image(
         width=width,
         height=height,
         negative_prompt=negative_prompt,
+        model_entry=entry,
     )
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
     if proc.returncode != 0 or not out_path.exists():
@@ -190,5 +325,29 @@ def generate_image(
         "filename": fname,
         "path": str(out_path),
         "mode": mode,
+        "model": entry["id"],
+        "model_kind": entry["kind"],
         "duration_ms": elapsed_ms,
+    }
+
+
+def install_image_models() -> Dict[str, Any]:
+    """Windows'ta model indirme/kurulum betiğini arka planda başlatır."""
+    if os.name != "nt":
+        raise RuntimeError("Görsel model kurulumu yalnızca Windows 5060 PC'de (PowerShell) çalışır.")
+    if not INSTALL_SCRIPT.exists():
+        raise RuntimeError(f"Kurulum betiği bulunamadı: {INSTALL_SCRIPT}")
+    DEFAULT_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    proc = subprocess.Popen(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(INSTALL_SCRIPT)],
+        cwd=str(ROOT_DIR),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+    return {
+        "started": True,
+        "pid": proc.pid,
+        "message": "Görsel model kurulumu arka planda başladı. İlerlemeyi 'Kurulum Logu'ndan izleyin.",
     }

@@ -397,9 +397,12 @@
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-base font-semibold text-white">Yerel Görsel Üretici (RTX 5060 • Text-to-Image)</h2>
-            <p class="text-xs text-zinc-400">Normal (FLUX.1-schnell) ve Sansürsüz (Juggernaut-XL v9) yerel görsel üretimi.</p>
+            <p class="text-xs text-zinc-400">Kurulu tüm modeller (FLUX + sansürsüz checkpoint'ler) taranır; normal modda FLUX yoksa sansürsüze otomatik düşer.</p>
           </div>
-          <button id="btn-refresh-img" class="px-3 py-1.5 rounded-xl text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-white transition">Durumu Yenile</button>
+          <div class="flex items-center gap-2">
+            <button id="btn-install-img" class="px-3 py-1.5 rounded-xl text-xs font-medium bg-pink-500/15 hover:bg-pink-500/25 border border-pink-500/30 text-pink-200 transition">Modelleri Kur / İndir</button>
+            <button id="btn-refresh-img" class="px-3 py-1.5 rounded-xl text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-white transition">Durumu Yenile</button>
+          </div>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -429,8 +432,9 @@
               <div>
                 <label class="block text-[11px] font-medium text-zinc-400 mb-1">Model Modu</label>
                 <select id="img-mode" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white">
-                  <option value="normal">Normal (FLUX.1-schnell)</option>
-                  <option value="uncensored">Sansürsüz (Juggernaut XL)</option>
+                  <option value="normal">Normal (FLUX → yoksa sansürsüz)</option>
+                  <option value="uncensored">Sansürsüz (önce sansürsüz)</option>
+                  <option value="auto">Otomatik (kurulu en iyi)</option>
                 </select>
               </div>
               <div>
@@ -440,6 +444,16 @@
                   <option value="1280x768">1280×768 (Web Hero)</option>
                   <option value="768x1280">768×1280 (Dikey)</option>
                 </select>
+              </div>
+              <div class="col-span-2">
+                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Model (isteğe bağlı — boşsa moda göre otomatik)</label>
+                <select id="img-model" class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs font-mono text-white">
+                  <option value="">Otomatik (moda göre)</option>
+                </select>
+              </div>
+              <div class="col-span-2">
+                <label class="block text-[11px] font-medium text-zinc-400 mb-1">Negatif Prompt (isteğe bağlı)</label>
+                <input id="img-negative" placeholder="blurry, low quality, watermark..." class="w-full rounded-xl bg-zinc-950 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-pink-500" />
               </div>
               <div class="col-span-2">
                 <button id="btn-gen-img" class="w-full py-2 px-4 rounded-xl text-xs font-semibold bg-pink-500 hover:bg-pink-400 text-zinc-950 transition">5060'ta Görsel Üret</button>

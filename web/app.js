@@ -1300,12 +1300,13 @@ async function loadImageStatus() {
     const st = await fetchJSON("/api/images/status");
     const norm = st.models.normal;
     const unc = st.models.uncensored;
-    const readyCount = (norm.ready ? 1 : 0) + (unc.ready ? 1 : 0);
+    const available = st.models.available || [];
+    const readyCount = available.length;
 
     const navBadge = document.getElementById("nav-img-badge");
     if (navBadge) {
-      navBadge.textContent = `${readyCount}/2`;
-      navBadge.className = readyCount === 2
+      navBadge.textContent = `${readyCount} model`;
+      navBadge.className = readyCount
         ? "text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300"
         : "text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300";
     }
@@ -1313,13 +1314,27 @@ async function loadImageStatus() {
     const setBadge = (id, m) => {
       const el = document.getElementById(id);
       if (!el) return;
-      el.textContent = m.ready ? `● HAZIR (${m.size_gb} GB)` : `İndiriliyor (${m.size_gb} GB)`;
+      el.textContent = m.ready ? `● HAZIR (${m.size_gb} GB)${m.fallback ? " • yedek" : ""}` : "Model yok";
+      el.title = m.name || "";
       el.className = m.ready
         ? "text-xs font-mono px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
         : "text-xs font-mono px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30";
     };
     setBadge("img-normal-badge", norm);
     setBadge("img-uncensored-badge", unc);
+
+    const modelSel = document.getElementById("img-model");
+    if (modelSel) {
+      const prev = modelSel.value;
+      modelSel.innerHTML =
+        '<option value="">Otomatik (moda göre)</option>' +
+        available
+          .map(
+            (m) =>
+              `<option value="${escapeHtml(m.id)}" ${m.id === prev ? "selected" : ""}>${escapeHtml(m.name)}${m.uncensored ? " • sansürsüz" : ""} (${m.size_gb} GB)</option>`
+          )
+          .join("");
+    }
 
     const logEl = document.getElementById("img-install-log");
     if (logEl) logEl.textContent = (st.install_log || []).join("\n") || "Kurulum logu bekleniyor...";
@@ -1349,6 +1364,16 @@ async function loadImageStatus() {
 }
 
 on("btn-refresh-img", "click", loadImageStatus);
+on("btn-install-img", "click", async () => {
+  if (!confirm("Görsel modelleri (FLUX + sansürsüz checkpoint) indirilsin mi? Bu işlem uzun sürebilir ve arka planda devam eder.")) return;
+  try {
+    const res = await fetchJSON("/api/images/install", { method: "POST" }, 30000);
+    showToast(res.message || "Kurulum başlatıldı.", "ok");
+    await loadImageStatus();
+  } catch (e) {
+    showToast("Kurulum başlatılamadı: " + e.message, "err");
+  }
+});
 on("btn-refresh-providers", "click", async () => {
   showToast("Sağlayıcılar test ediliyor...", "info");
   await loadProviders();
@@ -1358,6 +1383,8 @@ on("btn-gen-img", "click", async () => {
   const prompt = document.getElementById("img-prompt").value.trim();
   if (!prompt) return;
   const mode = document.getElementById("img-mode").value;
+  const model = document.getElementById("img-model").value;
+  const negative_prompt = document.getElementById("img-negative").value.trim();
   const [w, h] = document.getElementById("img-size").value.split("x").map(Number);
   const btn = document.getElementById("btn-gen-img");
   btn.disabled = true;
@@ -1365,10 +1392,10 @@ on("btn-gen-img", "click", async () => {
   try {
     const res = await fetchJSON(
       "/api/images/generate",
-      { method: "POST", body: JSON.stringify({ prompt, mode, width: w, height: h }) },
-      310000
+      { method: "POST", body: JSON.stringify({ prompt, mode, model, negative_prompt, width: w, height: h }) },
+      620000
     );
-    alert(`Görsel üretildi (${Math.round(res.duration_ms / 1000)} sn): ${res.filename}`);
+    alert(`Görsel üretildi (${Math.round(res.duration_ms / 1000)} sn • ${res.model}): ${res.filename}`);
     await loadImageStatus();
   } catch (e) {
     alert("Görsel üretim hatası: " + e.message);

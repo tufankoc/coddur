@@ -7,6 +7,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+# Task logları JSON kolonunda tutulur; her satır tüm kolonu yeniden yazar.
+# Uzun zincirlerde dosya/DB şişmesini önlemek için son N satır saklanır.
+# Tam ajan konuşma izleri `agent_messages` tablosunda sınırsız kalır.
+MAX_TASK_LOGS = 2000
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -265,6 +270,8 @@ class TaskStore:
             return
         logs = task["logs"]
         logs.append({"ts": _utc_now(), "msg": message})
+        if len(logs) > MAX_TASK_LOGS:
+            logs = logs[-MAX_TASK_LOGS:]
         with self._connect() as conn:
             conn.execute(
                 "UPDATE tasks SET logs = ?, updated_at = ? WHERE id = ?",

@@ -6,8 +6,9 @@ import re
 import shutil
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from coddur.config import CoddurConfig, DEFAULT_DATA_DIR, ModelProfile
 from coddur.direct_coder import NoFileBlocks, collect_workspace_files, direct_edit
@@ -21,7 +22,12 @@ from coddur.providers import ProviderError, chat_completion, resolve_provider
 from coddur.refusal import detect_refusal
 from coddur.safety import check_command_safety
 from coddur.store import TaskStore
-from coddur.worktree import TaskWorktree, cleanup_task_worktree, create_task_worktree
+from coddur.worktree import (
+    TaskWorktree,
+    cleanup_task_worktree,
+    create_task_worktree,
+    finalize_task_worktree,
+)
 
 LogCallback = Callable[[str], Awaitable[None]]
 
@@ -71,6 +77,72 @@ def detect_test_command(workspace: Path) -> str:
     if (workspace / "go.mod").exists():
         return "go test ./..."
     return ""
+
+
+def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def git_head(repo: Path) -> str:
+    res = _git(repo, "rev-parse", "HEAD", timeout=10)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def git_status_entries(repo: Path) -> set[str]:
+    status = _git(repo, "status", "--porcelain", timeout=15)
+    if status.returncode != 0:
+        return set()
+    return {line for line in status.stdout.splitlines() if line.strip()}
+
+
+def workspace_has_changes(
+    run_dir: Path,
+    base_sha: str,
+    base_status: Optional[set[str]] = None,
+) -> bool:
+    """Görev başından beri dosya değişti mi? (yeni commit, yeni dosya veya yeni değişiklik)"""
+    head = git_head(run_dir)
+    if head and (not base_sha or head != base_sha):
+        return True
+    current = git_status_entries(run_dir)
+    return bool(current - (base_status or set()))
+
+
+def recover_stale_tasks(store: TaskStore) -> int:
+    """Sunucu yeniden açıldığında önceki oturumdan 'running' kalmış görevleri kurtarır.
+
+    Bu yapılmazsa takılı bir görev sonsuza dek 'çalışıyor' görünür, yeni görevler
+    kuyruğa alınır ve hiç başlamaz ("zincir çalışıyor ama çıktı yok").
+    """
+    recovered = 0
+    for task in store.list_tasks(limit=200):
+        if task["status"] == "running":
+            store.update_status(task["id"], "interrupted", current_stage="sunucu yeniden başladı")
+            store.append_log(
+                task["id"],
+                "Sunucu yeniden başladığı için görev kesildi ('interrupted'). "
+                "Aynı görevi arayüzden yeniden başlatabilirsiniz.",
+            )
+            recovered += 1
+    return recovered
+
+
+def aider_file_candidates(workspace: Path, instruction: str, limit: int = 8) -> List[str]:
+    """Aider'a sohbet olarak verilecek dosyaları seçer (önce talimatta adı geçenler)."""
+    files = collect_workspace_files(workspace)
+    mentioned = [p for p in files if p.name and p.name in instruction]
+    mentioned_set = set(mentioned)
+    rest = sorted(
+        (p for p in files if p not in mentioned_set),
+        key=lambda p: (len(p.parts), str(p)),
+    )
+    ordered = mentioned + rest
+    return [str(p.relative_to(workspace)) for p in ordered[:limit]]
 
 
 def parse_plan_steps(plan_text: str, fallback_goal: str) -> List[str]:
@@ -307,6 +379,16 @@ class PipelineEngine:
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         call_counts[stage.role] = used + 1
 
+        # Kullanıcı "zincir çalışıyor ama çıktı yok" demesin: her ajan yanıtının
+        # kısa bir önizlemesi canlı terminal loglarına da düşsün.
+        preview = " ".join(reply.split())[:180]
+        if task_id:
+            await self._log(
+                task_id,
+                f"[{stage.role}] yanıt hazır ({len(reply)} karakter): {preview}",
+                on_log,
+            )
+
         refusal = detect_refusal(reply)
         if refusal.refused and uncensored_fallback and stage.role != uncensored_fallback.role:
             if task_id:
@@ -495,12 +577,16 @@ class PipelineEngine:
             provider=coder.provider,
         )
         full_msg = f"{coder.system_prompt.strip()}\n\nGÖREV:\n{instruction}".strip()
+        chat_files = aider_file_candidates(workspace, instruction)
+        if chat_files:
+            await self._log(task_id, f"[coder] Aider sohbetine dosyalar eklendi: {', '.join(chat_files)}", on_log)
         cmd = build_aider_command(
             goal=full_msg,
             profile=temp_profile,
             test_cmd=test_cmd,
             aider_bin=aider_bin,
             api_base=provider.base_url,
+            files=chat_files,
         )
         env = build_aider_env(self.config, base_url=provider.base_url, api_key=provider.api_key)
 
@@ -715,6 +801,95 @@ class PipelineEngine:
             await self._log(task_id, f"[translator] Çeviri atlandı ({exc}); orijinal hedef kullanılıyor.", on_log)
         return goal
 
+    def _write_task_report(
+        self,
+        task: Dict[str, Any],
+        workspace: Path,
+        run_dir: Path,
+        base_sha: str,
+        completed_titles: List[str],
+        last_test_output: str,
+        last_report: str,
+    ) -> Optional[Path]:
+        """Görev bitince kalıcı bir Markdown raporu üretir (Savaş Odası'na da düşer)."""
+        task_id = str(task["id"])
+        fresh = self.store.get_task(task_id) or task
+        status = str(fresh.get("status", "unknown"))
+        if not run_dir.exists():
+            run_dir = workspace
+        workspace.mkdir(parents=True, exist_ok=True)
+        head = git_head(run_dir)
+        commits = ""
+        diff_stat = ""
+        if base_sha and head and head != base_sha:
+            commits = _git(run_dir, "log", "--oneline", f"{base_sha}..{head}", timeout=15).stdout.strip()
+            diff_stat = _git(run_dir, "diff", "--stat", base_sha, head, timeout=15).stdout.strip()
+        dirty = _git(run_dir, "status", "--porcelain", timeout=15).stdout.strip()
+
+        todo_lines = [f"- [x] {t}" for t in completed_titles] or ["- (henüz yok)"]
+        lines: List[str] = [
+            "# Coddur Görev Raporu",
+            "",
+            f"- **Görev:** `{task_id}`",
+            f"- **Durum:** `{status}`",
+            f"- **Hedef:** {task.get('goal', '')}",
+            f"- **Çalışma dizini:** `{workspace}`",
+            f"- **Görev dizini:** `{run_dir}`",
+            f"- **Taban commit:** `{base_sha or '(yok)'}`",
+            f"- **Son commit:** `{head or '(yok)'}`",
+            f"- **Rapor zamanı:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+            "",
+            "## Tamamlanan TODO'lar",
+            *todo_lines,
+            "",
+            "## Değişiklikler (commit'ler)",
+            "```text",
+            commits or "(yeni commit yok)",
+            "```",
+            "",
+            "## Diff özeti",
+            "```text",
+            diff_stat or "(diff yok)",
+            "```",
+            "",
+            "## Commit edilmemiş / yeni dosyalar",
+            "```text",
+            dirty or "(temiz)",
+            "```",
+            "",
+            "## Son test çıktısı",
+            "```text",
+            (last_test_output or "(test çalışmadı)")[-4000:],
+            "```",
+            "",
+            "## Son ajan raporu",
+            "```text",
+            (last_report or "(yok)")[:4000],
+            "```",
+            "",
+        ]
+        content = "\n".join(lines)
+
+        report_dir = workspace / ".coddur" / "reports"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        report_path = report_dir / f"{task_id}.md"
+        report_path.write_text(content, encoding="utf-8")
+
+        try:
+            self.store.record_agent_message(
+                task_id=task_id,
+                project_id=str(task.get("project_id", "")),
+                role="report",
+                label="Nihai Görev Raporu",
+                model="coddur",
+                prompt="Görev sonu otomatik rapor",
+                response=content,
+                status="ok",
+            )
+        except Exception:
+            pass
+        return report_path
+
     async def run_pipeline_task(
         self,
         task_id: str,
@@ -750,6 +925,12 @@ class PipelineEngine:
 
         self.store.update_status(task_id, "running", current_stage="setup")
         active_wt: Optional[TaskWorktree] = None
+        run_dir = workspace
+        base_sha = ""
+        base_status: set[str] = set()
+        last_report = ""
+        last_test_output = ""
+        all_completed_titles: List[str] = []
         try:
             proj_id = task.get("project_id", "")
             working_goal = await self._translate_goal_to_english(
@@ -852,7 +1033,6 @@ class PipelineEngine:
 
             # Agora kalıbı: ana dalı kirletmeden görev için izole git worktree aç
             use_worktree = bool(task.get("metadata", {}).get("use_worktree", True))
-            run_dir = workspace
             if use_worktree:
                 active_wt = create_task_worktree(workspace, task_id)
                 run_dir = active_wt.worktree_path
@@ -868,6 +1048,11 @@ class PipelineEngine:
                 description=(project.get("description", "") if project else ""),
                 branch=branch,
             )
+            # Taban durumu harita yazıldıktan SONRA al: harita dosyası "ajan çıktısı" sayılmasın.
+            base_sha = git_head(run_dir)
+            base_status = git_status_entries(run_dir)
+            if base_sha:
+                await self._log(task_id, f"[worktree] Taban commit: {base_sha[:10]}", on_log)
             await self._log(task_id, "[project-map] `.coddur/PROJECT_MAP.md` güncellendi (kütüphane, yapı & asset haritası).", on_log)
             snapshot = f"{project_map_md}\n\n{_collect_repo_snapshot(run_dir)}"
             if sage_block:
@@ -902,7 +1087,8 @@ class PipelineEngine:
             loop_guard = RepetitionGuard(max_consecutive=3)
             last_report = research_notes or snapshot
             consecutive_failures = 0
-            all_completed_titles: List[str] = []
+            no_change_cycles = 0
+            coder_steps_run = 0
             master_todos: List[Dict[str, object]] = []
             seen_user_prompt_count = 0
 
@@ -1022,20 +1208,34 @@ class PipelineEngine:
                             + step_user_block
                         )
                         if role_name == "coder":
-                            await self._run_coder_step(task_id, run_dir, stage_obj, instruction, "", on_log)
-                        else:
-                            await self._call_chat_stage(
-                                stage_obj,
-                                instruction,
-                                call_counts,
-                                task_id=task_id,
-                                project_id=proj_id,
-                                uncensored_fallback=uncensored_stage,
-                                on_log=on_log,
+                            coder_steps_run += 1
+                        try:
+                            if role_name == "coder":
+                                code = await self._run_coder_step(task_id, run_dir, stage_obj, instruction, "", on_log)
+                                if code != 0:
+                                    raise RuntimeError(f"Kodlayıcı süreci {code} çıkış koduyla bitti.")
+                            else:
+                                await self._call_chat_stage(
+                                    stage_obj,
+                                    instruction,
+                                    call_counts,
+                                    task_id=task_id,
+                                    project_id=proj_id,
+                                    uncensored_fallback=uncensored_stage,
+                                    on_log=on_log,
+                                )
+                            step["status"] = "done"
+                            step["done"] = True
+                            all_completed_titles.append(str(step["title"]))
+                        except Exception as exc:
+                            step["status"] = "failed"
+                            step["done"] = False
+                            last_report = f"TODO #{step['index']} ({role_name}) başarısız: {exc}"
+                            await self._log(
+                                task_id,
+                                f"[tur {cycle} • {role_name}] TODO #{step['index']} başarısız: {exc}",
+                                on_log,
                             )
-                        step["status"] = "done"
-                        step["done"] = True
-                        all_completed_titles.append(str(step["title"]))
                         self.store.set_steps(task_id, master_todos)
 
                 # Faz C: Haritayı Güncelle + En Son Toplu Test + Diff İnceleme + Raporlama
@@ -1053,6 +1253,7 @@ class PipelineEngine:
                 if ok and high_findings:
                     ok = False
                     test_out = "Chimera Diff İnceleme Engeli:\n" + "\n".join(f.message for f in high_findings)
+                last_test_output = test_out
 
                 await self._log(task_id, f"[tur {cycle} • tester] Toplu Test Sonucu: {'PASS' if ok else 'FAIL'}", on_log)
 
@@ -1081,6 +1282,23 @@ class PipelineEngine:
                                 f"[acceptance] Gereklilikler henüz tamamlanmadı; zincir devam ediyor:\n{review[:900]}",
                                 on_log,
                             )
+                    if accepted:
+                        # Sahte başarı engeli: kodlayıcı çalıştı ama tek bir dosya bile değişmediyse
+                        # "testler geçti" boş bir depoda da doğru olur; projeyi tamamlamış sayma.
+                        if coder_steps_run > 0 and not workspace_has_changes(run_dir, base_sha, base_status):
+                            no_change_cycles += 1
+                            accepted = False
+                            review = (
+                                "NO CHANGES DETECTED: Kodlayıcı çalıştı ama çalışma dizininde hiçbir dosya değişmedi. "
+                                "Gereklilikleri gerçekten uygula; boş yanıtla TODO'yu tamamlanmış sayma."
+                            )
+                            await self._log(task_id, f"[verify] {review} ({no_change_cycles}/2)", on_log)
+                            if no_change_cycles >= 2:
+                                self.store.update_status(task_id, "failed", current_stage="no-output")
+                                last_report = review
+                                return "failed"
+                        else:
+                            no_change_cycles = 0
                     if accepted:
                         consecutive_failures = 0
                         self.memory.remember(
@@ -1151,10 +1369,32 @@ class PipelineEngine:
             await self._log(task_id, f"[engine] {max_cycles} tur tamamlandı ancak testler henüz geçmedi.", on_log)
             return "failed"
         except Exception as exc:
+            if task_id in self._cancelled:
+                self.store.update_status(task_id, "stopped", current_stage="stopped")
+                return "stopped"
             self.store.update_status(task_id, "failed", current_stage="error")
             await self._log(task_id, f"[engine] HATA ({type(exc).__name__}): {exc}", on_log)
             return "failed"
         finally:
+            # Her görev sonunda görünür bir çıktı bırak: rapor dosyası + Savaş Odası mesajı.
+            try:
+                report_path = self._write_task_report(
+                    task,
+                    workspace,
+                    run_dir,
+                    base_sha,
+                    all_completed_titles,
+                    last_test_output,
+                    last_report,
+                )
+                if report_path:
+                    self.store.append_log(task_id, f"[rapor] Nihai görev raporu: {report_path}")
+            except Exception as exc:  # rapor hatası asıl görevi maskelemesin
+                self.store.append_log(task_id, f"[rapor] Rapor yazılamadı: {exc}")
+
             if active_wt is not None:
-                cleanup_task_worktree(active_wt, keep_branch=True)
+                merged, merge_msg = finalize_task_worktree(active_wt, task_id)
+                self.store.append_log(task_id, f"[worktree] {merge_msg}")
+                if merged:
+                    cleanup_task_worktree(active_wt, keep_branch=True)
             self._cancelled.discard(task_id)

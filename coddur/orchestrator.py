@@ -25,6 +25,7 @@ def build_aider_command(
     metadata_file: Path | None = None,
     aider_bin: str = "aider",
     api_base: str | None = None,
+    files: List[str] | None = None,
 ) -> List[str]:
     """Verilen hedef ve model profili için tam Aider CLI komutunu üretir."""
     meta_path = metadata_file or DEFAULT_METADATA_PATH
@@ -62,6 +63,11 @@ def build_aider_command(
 
     if test_cmd.strip():
         cmd.extend(["--auto-test", "--test-cmd", test_cmd.strip()])
+
+    # Aider yalnızca sohbete eklenen dosyaları düzenleyebilir; dosya listesi
+    # verilmezse model hiçbir şey değiştirmeden yanıt üretebiliyordu.
+    if files:
+        cmd.extend([f for f in files if f])
 
     cmd.extend(["--message", goal])
     return cmd
