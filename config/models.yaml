@@ -1,0 +1,141 @@
+# Coddur model kaydı.
+# "Ana model" yoktur: her model yetenekleriyle tanımlanır, pipeline rolü yeteneğe
+# göre seçer. Yeni bir model indirmeden önce buraya ekleyip `scripts/model_bench.py`
+# ile ölçün; karar benchmark tablosuna göre verilir, indirme boyutuna göre değil.
+#
+# vram_gb: en ağır quantın yaklaşık bellek ihtiyacı (ağırlık + küçük bağlam).
+# 8 GB VRAM'in üstündekiler CPU offload ile çalışır; speed_class bunu yansıtır.
+# quality: aynı benchmark setindeki gözlemlenen geçme oranı sınıfı (1-5).
+# capabilities: reasoning, code, vision, uncensored, tts, image, video, ocr
+
+models:
+  - id: "google/gemma-4-12b-qat"
+    label: "Gemma 4 12B QAT"
+    params_b: 12
+    quant: "QAT 4-bit"
+    vram_gb: 7.5
+    context: 32768
+    speed_class: fast        # 8 GB'a sığar, tam GPU
+    quality: 4
+    capabilities: [reasoning, vision]
+    roles: [lead, verifier, fixer]
+    notes: "Varsayılan mimar; QAT sayesinde 8 GB'da tam GPU'da çalışır."
+
+  - id: "qwen2.5-coder-14b-instruct"
+    label: "Qwen2.5 Coder 14B"
+    params_b: 14
+    quant: "Q4_K_M"
+    vram_gb: 8.0
+    context: 32768
+    speed_class: fast
+    quality: 4
+    capabilities: [code]
+    roles: [coder]
+    notes: "Aider editörü; kod üretiminde yerel varsayılan."
+
+  - id: "deepseek/deepseek-r1-0528-qwen3-8b"
+    label: "DeepSeek R1 0528 Qwen3 8B"
+    params_b: 8
+    quant: "Q4_K_M"
+    vram_gb: 5.0
+    context: 32768
+    speed_class: fast
+    quality: 3
+    capabilities: [reasoning]
+    roles: [researcher]
+    notes: "Derin analiz için; düşünce zinciri uzun, yavaş ama 8 GB'a sığar."
+
+  - id: "qwen/qwen3-4b-2507"
+    label: "Qwen3 4B 2507"
+    params_b: 4
+    quant: "Q8_0"
+    vram_gb: 4.5
+    context: 32768
+    speed_class: very_fast
+    quality: 2
+    capabilities: [reasoning, code]
+    roles: [translator, tester, advisor, illustrator, narrator]
+    notes: "Yardımcı/çeviri/özet; en hızlı yerel model."
+
+  - id: "qwen2.5-coder-3b-instruct@q8_0"
+    label: "Qwen2.5 Coder 3B"
+    params_b: 3
+    quant: "Q8_0"
+    vram_gb: 3.5
+    context: 32768
+    speed_class: very_fast
+    quality: 2
+    capabilities: [code]
+    roles: [coder]
+    notes: "Hızlı mod; küçük düzenlemeler için."
+
+  - id: "qwen3.8-27b-heretic-abliterated-uncensored"
+    label: "Qwen3.8 27B Heretic"
+    params_b: 27
+    quant: "Q4_K_M"
+    vram_gb: 17.0
+    context: 32768
+    speed_class: slow        # 8 GB'da CPU offload
+    quality: 4
+    capabilities: [reasoning, uncensored]
+    roles: [lead, uncensored]
+    notes: "8 GB VRAM'e sığmaz; RAM offload ile 2-5 tok/s. Yalnız gece/derin analiz."
+
+  - id: "Jackrong/Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled-v2-GGUF"
+    label: "Qwen3.5 27B Opus-Distilled v2"
+    params_b: 27
+    quant: "Q4_K_M"
+    vram_gb: 16.5
+    context: 32768
+    speed_class: slow
+    quality: 3
+    capabilities: [reasoning, vision]
+    roles: [lead, researcher]
+    notes: "Genel akıl yürütme damıtması; kod odaklı değil, uzun bağlamda base'den geride olabilir."
+
+  # --- görsel üretim (stable-diffusion.cpp) ---
+  - id: "flux-schnell"
+    label: "FLUX.1-schnell Q4_K_S"
+    vram_gb: 7.0
+    speed_class: fast
+    quality: 3
+    capabilities: [image]
+    roles: [illustrator]
+    notes: "4 adım; 1024x1024 yaklaşık 2 dk. Hızlı taslak ve tipografi."
+
+  - id: "qwen-image-2.1-turbo"
+    label: "Qwen-Image 2.1 Turbo Q4_K_S"
+    vram_gb: 9.8
+    speed_class: slow
+    quality: 5
+    capabilities: [image, vision]
+    roles: [illustrator]
+    notes: "8 adım + Qwen3-VL-8B metin kodlayıcı; 8 GB'da CPU offload. Kalite için, hız için değil."
+
+  - id: "qwen-image-2.1"
+    label: "Qwen-Image 2.1 Q4_K_S"
+    vram_gb: 9.8
+    speed_class: very_slow
+    quality: 5
+    capabilities: [image]
+    roles: [illustrator]
+    notes: "20 adım, cfg 6. Düzenleme (image editing) destekli."
+
+  # --- ses ---
+  - id: "windows-sapi"
+    label: "Windows SAPI (yerel)"
+    vram_gb: 0
+    speed_class: very_fast
+    quality: 2
+    capabilities: [tts]
+    roles: [narrator]
+    notes: "Kurulum gerektirmez; Türkçe ses varsa doğrudan kullanılır."
+
+  - id: "piper"
+    label: "Piper TTS"
+    vram_gb: 0.3
+    speed_class: very_fast
+    quality: 4
+    capabilities: [tts]
+    roles: [narrator]
+    notes: "ONNX; Türkçe voice modeli ayrıca indirilir. Kaliteli ve hızlı."

@@ -40,6 +40,20 @@ FLUX_FILES = [
 FLUX_COMPONENT_NAMES = set(FLUX_FILES)
 JUGGERNAUT_FILE = "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors"
 
+# Qwen-Image 2.1 (stable-diffusion.cpp): diffusion model + Qwen3-VL metin
+# kodlayıcı + kendi VAE'si. Üç dosya birlikte gerekir; VAE eski Qwen/Wan VAE'leriyle
+# değiştirilemez. 8 GB VRAM'de toplam ~9.8 GB olduğu için CPU offload zorunlu.
+QWEN_IMAGE_FILES = {
+    "turbo": "Qwen-Image-2.1-Turbo-Q4_K_S.gguf",
+    "base": "Qwen-Image-2.1-Q4_K_S.gguf",
+    "llm": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "vae": "qwen_image_2.1_vae_bf16.safetensors",
+}
+QWEN_IMAGE_COMPONENT_NAMES = set(QWEN_IMAGE_FILES.values())
+
+# Qwen Image 2.1 giriş/çıkış boyutları 32'nin katı olmalı.
+QWEN_IMAGE_SIZE_MULTIPLE = 32
+
 CHECKPOINT_EXTS = {".safetensors", ".ckpt", ".gguf"}
 
 # Dosya adında bu izler varsa model "sansürsüz" kabul edilir (sıralamada öne geçer).
@@ -96,6 +110,18 @@ def _flux_ready() -> bool:
         and (MODELS_DIR / f).stat().st_size > 100_000_000
         and f not in downloading
         for f in FLUX_FILES
+    )
+
+
+def _qwen_ready(variant: str = "turbo") -> bool:
+    downloading = _downloading_model_files()
+    needed = [QWEN_IMAGE_FILES.get(variant) or QWEN_IMAGE_FILES["turbo"],
+              QWEN_IMAGE_FILES["llm"], QWEN_IMAGE_FILES["vae"]]
+    return all(
+        (MODELS_DIR / f).exists()
+        and (MODELS_DIR / f).stat().st_size > 100_000_000
+        and f not in downloading
+        for f in needed
     )
 
 
@@ -197,13 +223,35 @@ def scan_image_models() -> List[Dict[str, Any]]:
             }
         )
 
+    for variant, label in (("turbo", "Qwen-Image 2.1 Turbo (Q4_K_S)"), ("base", "Qwen-Image 2.1 (Q4_K_S)")):
+        if _qwen_ready(variant):
+            models.append(
+                {
+                    "id": f"qwen-image-2.1{'-turbo' if variant == 'turbo' else ''}",
+                    "name": label,
+                    "kind": "qwen_image",
+                    "variant": variant,
+                    "uncensored": False,
+                    "ready": True,
+                    "size_gb": round(
+                        sum(_file_gb(MODELS_DIR / f) for f in (
+                            QWEN_IMAGE_FILES[variant], QWEN_IMAGE_FILES["llm"], QWEN_IMAGE_FILES["vae"]
+                        )),
+                        2,
+                    ),
+                    "path": str(MODELS_DIR / QWEN_IMAGE_FILES[variant]),
+                }
+            )
+
     if MODELS_DIR.exists():
         downloading = _downloading_model_files()
         for path in sorted(MODELS_DIR.iterdir()):
             if not path.is_file() or path.suffix.lower() not in CHECKPOINT_EXTS:
                 continue
-            # FLUX'un parçaları (VAE, CLIP-L, T5, diffusion gguf) checkpoint değildir.
+            # FLUX ve Qwen-Image parçaları (VAE, metin kodlayıcı, diffusion gguf) checkpoint değildir.
             if path.name in FLUX_COMPONENT_NAMES or path.name.startswith(("t5-", "flux1-")):
+                continue
+            if path.name in QWEN_IMAGE_COMPONENT_NAMES:
                 continue
             # Hâlâ indirilen dosya "hazır" sayılmaz (yarım checkpoint yüklenirse üretim çöker).
             if path.name in downloading:
@@ -231,6 +279,8 @@ def resolve_image_model(mode: str = "auto", model_id: Optional[str] = None) -> O
     if not models:
         return None
 
+    # Açık seçim: CODDUR_IMAGE_MODEL ortam değişkeni (ör. "qwen-image-2.1-turbo").
+    model_id = model_id or os.environ.get("CODDUR_IMAGE_MODEL") or None
     if model_id:
         wanted = model_id.strip().lower()
         match = next(
@@ -315,6 +365,40 @@ def build_sd_command(
                 "name": Path(JUGGERNAUT_FILE).stem,
                 "path": str(MODELS_DIR / JUGGERNAUT_FILE),
             }
+
+    if entry["kind"] == "qwen_image":
+        variant = str(entry.get("variant") or "turbo")
+        diffusion = MODELS_DIR / (QWEN_IMAGE_FILES.get(variant) or QWEN_IMAGE_FILES["turbo"])
+        size = int(QWEN_IMAGE_SIZE_MULTIPLE)
+        cmd = [
+            str(sd_bin),
+            "--diffusion-model",
+            str(diffusion),
+            "--llm",
+            str(MODELS_DIR / QWEN_IMAGE_FILES["llm"]),
+            "--vae",
+            str(MODELS_DIR / QWEN_IMAGE_FILES["vae"]),
+            "-p",
+            prompt,
+            "-W",
+            str(max(size, int(width) // size * size)),
+            "-H",
+            str(max(size, int(height) // size * size)),
+            "--offload-to-cpu",
+            "--vae-tiling",
+            "-o",
+            str(output_path),
+        ]
+        if variant == "turbo":
+            cmd.extend(
+                ["--sigmas", "qwen-image-2.1-turbo", "--steps", "8",
+                 "--cfg-scale", "1.0", "--sampling-method", "euler"]
+            )
+        else:
+            cmd.extend(["--steps", "20", "--cfg-scale", "6.0", "--sampling-method", "euler"])
+        if negative_prompt.strip():
+            cmd.extend(["-n", negative_prompt.strip()])
+        return cmd
 
     if entry["kind"] == "flux":
         return [
@@ -450,7 +534,9 @@ def generate_image(
         model_entry=entry,
     )
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    # Qwen-Image 2.1 8 GB'da CPU offload ile çalışır: tek görsel 10+ dakika sürebilir.
+    timeout = 1800 if entry.get("kind") == "qwen_image" else 600
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
     if proc.returncode != 0 or not out_path.exists():

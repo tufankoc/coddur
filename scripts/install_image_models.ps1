@@ -51,7 +51,13 @@ $Files = @(
     @{ Name = "clip_l.safetensors"; Url = "https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors" },
     @{ Name = "t5-v1_1-xxl-encoder-Q4_K_M.gguf"; Url = "https://huggingface.co/city96/t5-v1_1-xxl-encoder-gguf/resolve/main/t5-v1_1-xxl-encoder-Q4_K_M.gguf" },
     @{ Name = "flux1-schnell-Q4_K_S.gguf"; Url = "https://huggingface.co/city96/FLUX.1-schnell-gguf/resolve/main/flux1-schnell-Q4_K_S.gguf" },
-    @{ Name = "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors"; Url = "https://huggingface.co/RunDiffusion/Juggernaut-XL-v9/resolve/main/Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors" }
+    @{ Name = "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors"; Url = "https://huggingface.co/RunDiffusion/Juggernaut-XL-v9/resolve/main/Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors" },
+    # Qwen-Image 2.1 Turbo + Qwen3-VL metin kodlayıcı + VAE (~9.8 GB).
+    # Temel (Turbo olmayan) diffusion modeli istenirse:
+    #   https://huggingface.co/off-grid-ai/Qwen-Image-2.1-GGUF/resolve/main/Qwen-Image-2.1-Q4_K_S.gguf
+    @{ Name = "Qwen-Image-2.1-Turbo-Q4_K_S.gguf"; Url = "https://huggingface.co/off-grid-ai/Qwen-Image-2.1-Turbo-GGUF/resolve/main/Qwen-Image-2.1-Turbo-Q4_K_S.gguf" },
+    @{ Name = "Qwen3VL-8B-Instruct-Q4_K_M.gguf"; Url = "https://huggingface.co/off-grid-ai/Qwen-Image-2.1-Companions-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf" },
+    @{ Name = "qwen_image_2.1_vae_bf16.safetensors"; Url = "https://huggingface.co/off-grid-ai/Qwen-Image-2.1-Companions-GGUF/resolve/main/qwen_image_2.1_vae_bf16.safetensors" }
 ) + $ExtraModels
 
 $total = $Files.Count + 2

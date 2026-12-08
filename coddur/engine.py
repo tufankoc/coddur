@@ -30,6 +30,8 @@ from coddur.refusal import detect_refusal
 from coddur.safety import check_command_safety
 from coddur.skills import format_skills_block, load_skills_config, select_skills
 from coddur.store import TaskStore
+from coddur.textutil import clip_text
+from coddur.tts import synthesize as synthesize_tts
 from coddur.worktree import (
     TaskWorktree,
     cleanup_task_worktree,
@@ -1185,7 +1187,7 @@ class PipelineEngine:
             label=coder.label,
             model=coder.model,
             prompt=instruction,
-            response=reply[-6000:],
+            response=clip_text(reply, 6000),
             status="ok",
             duration_ms=elapsed_ms,
         )
@@ -1838,7 +1840,7 @@ class PipelineEngine:
             "",
             "## Son test çıktısı",
             "```text",
-            (last_test_output or "(test çalışmadı)")[-4000:],
+            clip_text(last_test_output or "(test çalışmadı)", 4000),
             "```",
             "",
             "## Son ajan raporu",
@@ -2244,11 +2246,12 @@ class PipelineEngine:
                         f"{directives_block}"
                         f"{self._roster_block(project_key, 'lead')}\n\n"
                         f"Completed TODOs so far:\n{done_summary}\n\n"
-                        f"Current State / Latest Report:\n{last_report[:3200]}\n\n"
+                        f"Current State / Latest Report:\n{clip_text(last_report, 3200)}\n\n"
                         "Assign concrete TODO items for this cycle with tailored prompts using: "
                         "`1. [coder] Short title | PROMPT: Exact instructions`. "
                         "For visual assets use `N. [illustrator] Short title | PROMPT: detailed English image prompt` "
                         "(separate multiple prompts with `||`; add [uncensored] for adult-only requests, never minors). "
+                        "For voice-over / narration audio use `N. [narrator] Short title | PROMPT: what should be said and in which language`. "
                         "To call a configured MCP tool use `N. [mcp] Short title | MCP: server/tool {\"arg\": \"value\"}`. "
                         "For a self-contained sub-project that deserves its own worktree and budget use "
                         "`N. [delegate] Short title | PROMPT: complete sub-task`. "
@@ -2328,9 +2331,9 @@ class PipelineEngine:
                                 task_id, {"consumed_user_prompts": seen_user_prompt_count}
                             )
                         generated_assets = [
-                            t.split("Görsel üretildi: ", 1)[1]
+                            t.split(": ", 1)[1]
                             for t in all_completed_titles
-                            if t.startswith("Görsel üretildi: ")
+                            if t.startswith(("Görsel üretildi: ", "Ses üretildi: "))
                         ]
                         assets_block = (
                             "\n\nGENERATED MEDIA ASSETS (relative paths you can reference in the project):\n"
@@ -2348,6 +2351,14 @@ class PipelineEngine:
                         skills_block = await self._skills_for(
                             task_id, skill_query, role_name, on_log
                         )
+                        # Kalıcı hafızadan yalnız bu TODO ile ilgili kompakt notlar.
+                        # Tüm geçmişi bağlama dökmek yerine en fazla 3 kayıt getirilir.
+                        try:
+                            memory_block = self.memory.format_recall_block(
+                                project_key, f"{step['title']} {tailored}".strip(), limit=3
+                            )
+                        except Exception:
+                            memory_block = ""
                         instruction = (
                             f"Cycle {cycle} — Main Goal: {working_goal}\n"
                             f"TODO #{step['index']}: {step['title']}\n"
@@ -2355,7 +2366,8 @@ class PipelineEngine:
                             + requirements_block
                             + step_user_block
                             + assets_block
-                            + (docs_block[:2500] if docs_block else "")
+                            + (clip_text(docs_block, 2500) if docs_block else "")
+                            + (f"\n\n{memory_block}" if memory_block else "")
                             + skills_block
                             + directives_block
                             + self._roster_block(project_key, role_name)
@@ -2379,6 +2391,41 @@ class PipelineEngine:
                                 step["proof"] = ", ".join(generated_assets)
                                 for asset in generated_assets:
                                     all_completed_titles.append(f"Görsel üretildi: {asset}")
+                            elif role_name == "narrator":
+                                narration = await self._call_chat_stage(
+                                    stage_obj,
+                                    instruction
+                                    + "\n\nWrite ONLY the text to be spoken aloud (no headings, no markdown, "
+                                    "no stage directions). Match the requested language and keep it natural.",
+                                    call_counts,
+                                    task_id=task_id,
+                                    project_id=proj_id,
+                                    uncensored_fallback=uncensored_stage,
+                                    on_log=on_log,
+                                )
+                                audio_dir = run_dir / "assets" / "audio"
+                                wav_path = audio_dir / f"narration_{step['index']}.wav"
+                                try:
+                                    audio = await asyncio.to_thread(
+                                        synthesize_tts, narration, wav_path
+                                    )
+                                    step["proof"] = audio["path"]
+                                    try:
+                                        rel_audio = str(
+                                            Path(audio["path"]).resolve().relative_to(run_dir.resolve())
+                                        )
+                                    except ValueError:
+                                        rel_audio = str(audio["path"])
+                                    all_completed_titles.append(f"Ses üretildi: {rel_audio}")
+                                except Exception as tts_exc:
+                                    # TTS yoksa görev patlamaz: senaryo metni yine de üretilir.
+                                    audio_dir.mkdir(parents=True, exist_ok=True)
+                                    script_path = audio_dir / f"narration_{step['index']}.txt"
+                                    script_path.write_text(narration, encoding="utf-8")
+                                    step["proof"] = (
+                                        f"senaryo kaydedildi ({len(narration)} karakter); "
+                                        f"TTS kullanılamadı: {tts_exc}"
+                                    )
                             elif role_name in ("mcp", "tool"):
                                 mcp_result = await self._run_mcp_step(task_id, step, on_log)
                                 step["proof"] = f"MCP yanıtı {len(mcp_result)} karakter"
@@ -2410,6 +2457,17 @@ class PipelineEngine:
                             step["status"] = "failed"
                             step["done"] = False
                             last_report = f"TODO #{step['index']} ({role_name}) başarısız: {exc}"
+                            # Başarısızlığı hafızaya yaz: sonraki tur/fixer aynı hatayı
+                            # sıfırdan keşfetmesin, kısmi çıktı ve gerekçe kaybolmasın.
+                            try:
+                                self.memory.remember(
+                                    project_key,
+                                    "todo-failure",
+                                    str(step["title"])[:120],
+                                    f"{type(exc).__name__}: {exc}",
+                                )
+                            except Exception:
+                                pass
                             await self._log(
                                 task_id,
                                 f"[tur {cycle} • {role_name}] TODO #{step['index']} başarısız: {exc}",

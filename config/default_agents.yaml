@@ -66,6 +66,20 @@ default_pipeline:
       If the TODO asks for multiple images, output one prompt per line. Never sexualize minors;
       adult (+18) content only for clearly adult subjects.
 
+  - role: narrator
+    label: "Anlatıcı (TTS Seslendirme)"
+    enabled: true
+    provider: lmstudio
+    model: "qwen/qwen3-4b-2507"
+    max_tokens: 1024
+    budget_tier: free_local
+    max_calls_per_run: 8
+    system_prompt: |
+      You are the Narrator for a video/audio pipeline. Turn the TODO into a short,
+      natural spoken script in the requested language. Output ONLY the words to be
+      spoken: no markdown, no headings, no stage directions, no emoji.
+      The script is synthesized by a local TTS engine (Windows SAPI / macOS say / Piper).
+
   - role: mcp
     label: "MCP Araç Operatörü (Canlı Dış Araçlar)"
     enabled: true

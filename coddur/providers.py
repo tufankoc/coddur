@@ -489,6 +489,85 @@ def extract_reply(payload: Dict[str, Any]) -> str:
     return text
 
 
+def _merge_system_messages(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """System mesajını ilk user mesajına gömer (chat template system rolünü reddederse)."""
+    system = [m for m in messages if m.get("role") == "system"]
+    if not system:
+        return messages
+    rest = [dict(m) for m in messages if m.get("role") != "system"]
+    text = "\n\n".join(str(m.get("content") or "") for m in system).strip()
+    if not rest:
+        return [{"role": "user", "content": text}]
+    if rest[0].get("role") == "user":
+        rest[0]["content"] = f"{text}\n\n---\n\n{rest[0].get('content') or ''}"
+    else:
+        rest.insert(0, {"role": "user", "content": text})
+    return rest
+
+
+def _shrink_messages(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Bağlam taşmasında en eski büyük mesajları atar; son mesajlar korunur."""
+    if len(messages) <= 2:
+        return messages
+    target = int(sum(len(str(m.get("content") or "")) for m in messages) * 0.6)
+    out = [dict(m) for m in messages]
+    while len(out) > 2 and sum(len(str(m.get("content") or "")) for m in out) > target:
+        # system mesajları ve son 2 mesaj korunur
+        removable = [
+            i for i, m in enumerate(out[:-2]) if m.get("role") != "system"
+        ]
+        if not removable:
+            break
+        del out[removable[0]]
+    return out
+
+
+def _adapt_request(
+    payload: Dict[str, Any],
+    messages: List[Dict[str, str]],
+    status: int,
+    body: str,
+    applied: set,
+) -> Optional[tuple]:
+    """400/422 yanıtına göre isteği uyarlar.
+
+    Dönüş: açıklama metni, ("system", yeni_mesajlar), ("context", yeni_mesajlar)
+    ya da uyarlanabilecek bir şey yoksa None. Amaç: yerel modellerin chat
+    template farklılıkları ve bağlam aşımı yüzünden görevi bırakmamak.
+    """
+    if status not in (400, 422):
+        return None
+    lowered = (body or "").lower()
+
+    if "think" in lowered and "think" not in applied:
+        for key in ("think", "enable_thinking", "reasoning_effort", "thinking"):
+            if key in payload:
+                payload.pop(key, None)
+                applied.add("think")
+                return f"thinking parametresi kaldırıldı ({key})"
+
+    if any(k in lowered for k in ("system", "role", "template")) and "system" not in applied:
+        merged = _merge_system_messages(messages)
+        if merged != messages:
+            applied.add("system")
+            return ("system", merged)
+
+    if any(
+        k in lowered
+        for k in ("context", "exceed", "too long", "n_ctx", "maximum context", "too many tokens")
+    ) and "context" not in applied:
+        max_tokens = int(payload.get("max_tokens") or 0)
+        if max_tokens > 512:
+            payload["max_tokens"] = max(512, max_tokens // 2)
+            applied.add("context")
+            return f"max_tokens {max_tokens} → {payload['max_tokens']}"
+        shrunk = _shrink_messages(messages)
+        if shrunk != messages:
+            applied.add("context")
+            return ("context", shrunk)
+    return None
+
+
 async def chat_completion(
     provider: ResolvedProvider,
     *,
@@ -500,14 +579,19 @@ async def chat_completion(
     retries: Optional[int] = None,
     timeout: Optional[float] = None,
 ) -> str:
-    """OpenAI uyumlu tek sohbet çağrısı; 429/5xx için üstel geri çekilme uygular."""
+    """OpenAI uyumlu tek sohbet çağrısı.
+
+    - 429/5xx: üstel geri çekilme
+    - 400/422: thinking parametresi, system rolü veya bağlam aşımı ise istek uyarlanıp yeniden denenir
+    """
     if not model:
         raise ProviderError(f"{provider.label}: model adı boş.")
 
     attempts = retries if retries is not None else (0 if provider.is_local else 3)
+    current = [dict(m) for m in messages]
     payload: Dict[str, Any] = {
         "model": model,
-        "messages": messages,
+        "messages": current,
         "temperature": temperature,
         "max_tokens": max_tokens or provider.max_output_tokens,
     }
@@ -516,6 +600,7 @@ async def chat_completion(
 
     limiter = rate_limiter(provider)
     last_error: Optional[Exception] = None
+    applied: set = set()
 
     for attempt in range(attempts + 1):
         await limiter.acquire()
@@ -528,6 +613,20 @@ async def chat_completion(
                         "Content-Type": "application/json",
                     },
                     json=payload,
+                )
+            if resp.status_code in (400, 422):
+                adapted = _adapt_request(payload, current, resp.status_code, resp.text, applied)
+                if adapted is not None:
+                    if isinstance(adapted, tuple):
+                        kind, current = adapted[0], adapted[1]
+                        payload["messages"] = current
+                        note = "system rolü user mesajına gömüldü" if kind == "system" else "mesajlar kısaltıldı"
+                    else:
+                        note = adapted
+                    # Uyarlama anında yeniden dene; geri çekilme bekleme.
+                    continue
+                raise ProviderError(
+                    f"{provider.label} HTTP {resp.status_code}: {resp.text[:300]}"
                 )
             if resp.status_code == 429 or resp.status_code >= 500:
                 raise ProviderError(

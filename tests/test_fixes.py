@@ -1242,3 +1242,97 @@ def test_recover_pending_followups_caps_and_marks_older(tmp_path: Path) -> None:
     assert any("yeni talimat" in g for g in goals)
     assert not any("eski talimat" in g for g in goals)
     assert store.get_task(older["id"])["metadata"]["consumed_user_prompts"] == 1
+
+
+def test_clip_text_keeps_head_and_tail() -> None:
+    from coddur.textutil import clip_text
+
+    text = "BASLANGIC " + ("x" * 5000) + " SON"
+    out = clip_text(text, 600)
+    assert len(out) <= 800
+    assert out.startswith("BASLANGIC")
+    assert out.endswith("SON")
+    assert "kırpıldı" in out
+    assert clip_text("kısa", 600) == "kısa"
+
+
+def test_provider_adapts_think_system_and_context() -> None:
+    from coddur.providers import _adapt_request
+
+    payload = {"messages": [], "max_tokens": 4096, "think": True}
+    applied: set = set()
+    note = _adapt_request(payload, [], 400, '{"error": "think is not supported"}', applied)
+    assert note and "think" in str(note) and "think" not in payload
+
+    messages = [
+        {"role": "system", "content": "SEN SİSTEMSİN"},
+        {"role": "user", "content": "merhaba"},
+    ]
+    applied.clear()
+    adapted = _adapt_request({"max_tokens": 100}, messages, 400, "system role not supported", applied)
+    assert isinstance(adapted, tuple) and adapted[0] == "system"
+    merged = adapted[1]
+    assert len(merged) == 1 and merged[0]["role"] == "user"
+    assert "SEN SİSTEMSİN" in merged[0]["content"]
+
+    applied.clear()
+    payload = {"max_tokens": 4096}
+    long_messages = [{"role": "user", "content": "a" * 1000} for _ in range(6)]
+    note = _adapt_request(payload, long_messages, 422, "maximum context length exceeded", applied)
+    assert payload["max_tokens"] == 2048 and note
+
+
+def test_model_registry_selects_by_capability() -> None:
+    from coddur.model_registry import best_model, get_model, models_with
+
+    assert get_model("qwen-image-2.1-turbo")["capabilities"][0] == "image"
+    tts = models_with("tts")
+    assert tts and all("tts" in m["capabilities"] for m in tts)
+    best = best_model("reasoning", max_vram_gb=8.0)
+    assert best and best["vram_gb"] <= 8.0
+    assert best_model("reasoning", max_vram_gb=8.0, role="lead") is not None
+
+
+def test_qwen_image_command_shape(tmp_path) -> None:
+    from coddur.image_gen import QWEN_IMAGE_FILES, build_sd_command
+
+    entry = {
+        "id": "qwen-image-2.1-turbo",
+        "kind": "qwen_image",
+        "variant": "turbo",
+        "path": str(tmp_path / QWEN_IMAGE_FILES["turbo"]),
+    }
+    cmd = build_sd_command(
+        sd_bin=tmp_path / "sd-cli",
+        prompt="a cat",
+        output_path=tmp_path / "out.png",
+        mode="normal",
+        width=1000,
+        height=700,
+        model_entry=entry,
+    )
+    joined = " ".join(cmd)
+    assert "--diffusion-model" in cmd and "--llm" in cmd and "--vae" in cmd
+    assert "qwen-image-2.1-turbo" in cmd
+    assert "qwen-image-2.1-turbo" in joined
+    assert QWEN_IMAGE_FILES["llm"] in joined and QWEN_IMAGE_FILES["vae"] in joined
+    width = cmd[cmd.index("-W") + 1]
+    height = cmd[cmd.index("-H") + 1]
+    assert int(width) % 32 == 0 and int(height) % 32 == 0
+    assert "--offload-to-cpu" in cmd
+
+
+def test_tts_status_is_safe() -> None:
+    from coddur.tts import tts_status
+
+    status = tts_status()
+    assert isinstance(status, dict)
+    assert set(status) == {"available", "backends"}
+    assert isinstance(status["backends"], list)
+
+
+def test_narrator_stage_in_default_pipeline() -> None:
+    from coddur.pipeline import load_default_pipeline
+
+    roles = [s.role for s in load_default_pipeline()]
+    assert "narrator" in roles
