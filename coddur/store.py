@@ -280,6 +280,21 @@ class TaskStore:
                 (json.dumps(steps, ensure_ascii=False), _utc_now(), task_id),
             )
 
+    def update_task_metadata(self, task_id: str, updates: Dict[str, Any]) -> None:
+        """Görev metadata'sındaki anahtarları günceller (ör. işlenen ek prompt sayısı)."""
+        if not updates:
+            return
+        with self._connect() as conn:
+            row = conn.execute("SELECT metadata FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                return
+            meta = json.loads(row["metadata"] or "{}")
+            meta.update(updates)
+            conn.execute(
+                "UPDATE tasks SET metadata = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), _utc_now(), task_id),
+            )
+
     def append_log(self, task_id: str, message: str) -> None:
         task = self.get_task(task_id)
         if not task:

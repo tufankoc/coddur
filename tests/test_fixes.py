@@ -364,6 +364,11 @@ def test_pipeline_end_to_end_merges_output_to_workspace(tmp_path: Path, monkeypa
     monkeypatch.setattr(engine, "_call_chat_stage", fake_chat)
     monkeypatch.setattr(engine, "_run_coder_step", fake_coder)
     monkeypatch.setattr(engine_module, "generate_image", fake_image)
+    monkeypatch.setattr(
+        engine_module,
+        "get_image_status",
+        lambda: {"models": {"available": [{"id": "fake-model", "ready": True}]}},
+    )
 
     result = asyncio.run(engine.run_pipeline_task(task["id"]))
 
@@ -640,3 +645,46 @@ def test_detect_prepare_command_runs_once(tmp_path: Path) -> None:
     assert detect_prepare_command(tmp_path).startswith("npm install")
     (tmp_path / "node_modules").mkdir()
     assert detect_prepare_command(tmp_path) == ""
+
+
+def test_truncated_reply_still_applies_complete_file_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Token limitinde kesilen yanıtın TAMAMLANMIŞ dosyaları yazılır, yarım dosya asla yazılmaz."""
+    from coddur import direct_coder
+
+    async def fake_chat(*args, **kwargs):
+        return (
+            "### FILE: good.py\n```python\nprint(1)\n```\n"
+            "### FILE: bad.py\n```python\nprint('yarım')"
+        )
+
+    monkeypatch.setattr(direct_coder, "chat_completion", fake_chat)
+    provider = ResolvedProvider(name="x", label="X", base_url="http://x", api_key="k")
+
+    reply, written = asyncio.run(direct_edit(provider, "m", tmp_path, "dosya yaz"))
+
+    assert written == ["good.py"]
+    assert (tmp_path / "good.py").read_text().strip() == "print(1)"
+    assert not (tmp_path / "bad.py").exists()
+    assert reply.count("```") % 2 == 1  # yanıtın kesildiği bilgisi korunur
+
+
+def test_update_task_metadata_merges_keys(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path / "t.db")
+    task = store.create_task(
+        goal="a", profile="p", workspace=str(tmp_path / "ws"), metadata={"x": 1}
+    )
+    store.update_task_metadata(task["id"], {"consumed_user_prompts": 2})
+    meta = store.get_task(task["id"])["metadata"]
+    assert meta["x"] == 1
+    assert meta["consumed_user_prompts"] == 2
+
+
+def test_detect_syntax_check_for_python(tmp_path: Path) -> None:
+    from coddur.engine import detect_syntax_check
+
+    assert detect_syntax_check(tmp_path) == ""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    cmd = detect_syntax_check(tmp_path)
+    assert "compileall" in cmd

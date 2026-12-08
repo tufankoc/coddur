@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +16,7 @@ from coddur.app_runner import run_hint, start_app
 from coddur.config import CoddurConfig, DEFAULT_DATA_DIR, ModelProfile
 from coddur.direct_coder import NoFileBlocks, collect_workspace_files, direct_edit
 from coddur.guards import RepetitionGuard, review_workspace_diff
-from coddur.image_gen import generate_image
+from coddur.image_gen import generate_image, get_image_status
 from coddur.lmstudio import LMStudioBridge
 from coddur.memory import SageMemory
 from coddur.orchestrator import build_aider_command, build_aider_env
@@ -219,6 +220,19 @@ def detect_prepare_command(workspace: Path) -> str:
         return "uv sync"
     if (workspace / "Gemfile").exists() and not (workspace / "Gemfile.lock").exists():
         return "bundle install"
+    return ""
+
+
+def detect_syntax_check(workspace: Path) -> str:
+    """Test komutu yoksa en azından dil düzeyinde sözdizimi kontrolü üretir."""
+    ignore = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build"}
+    for root, dirs, files in os.walk(workspace):
+        dirs[:] = [d for d in dirs if d not in ignore]
+        if any(f.endswith(".py") for f in files):
+            return (
+                f'"{sys.executable}" -m compileall -q '
+                f'-x "(\\.venv|node_modules|\\.git|__pycache__)" .'
+            )
     return ""
 
 
@@ -623,6 +637,8 @@ class PipelineEngine:
         if not effective_cmd or effective_cmd.lower() == "auto":
             effective_cmd = detect_test_command(workspace)
         if not effective_cmd:
+            effective_cmd = detect_syntax_check(workspace)
+        if not effective_cmd:
             return True, "Bu repo için harici test paketi yok; diff & syntax kontrolüyle devam edildi."
         risk = check_command_safety(effective_cmd)
         if not risk.allowed:
@@ -795,6 +811,13 @@ class PipelineEngine:
             disable_thinking=coder.disable_thinking,
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if reply.count("```") % 2 != 0:
+            await self._log(
+                task_id,
+                "[coder:direct] UYARI: yanıt token limitinde kesildi; tamamlanan dosyalar yazıldı, "
+                "kalan dosyalar bir sonraki turda yeniden istenecek.",
+                on_log,
+            )
         for rel in written:
             await self._log(task_id, f"[coder:direct] yazıldı → {rel}", on_log)
 
@@ -1362,6 +1385,19 @@ class PipelineEngine:
                     f"[prepare] {'Tamamlandı' if prep_ok else 'Başarısız'}:\n{prep_out[-800:]}",
                     on_log,
                 )
+
+            try:
+                image_ready = bool(get_image_status().get("models", {}).get("available"))
+            except Exception:
+                image_ready = False
+            image_capability_note = (
+                ""
+                if image_ready
+                else "\n\nCAPABILITY NOTE: IMAGE GENERATION IS NOT AVAILABLE right now "
+                "(no local image model installed / still downloading). Do NOT assign "
+                "[illustrator] TODOs this cycle; use text, CSS/SVG or placeholder assets instead "
+                "and mention it in the report."
+            )
             await self._log(task_id, "[project-map] `.coddur/PROJECT_MAP.md` güncellendi (kütüphane, yapı & asset haritası).", on_log)
             snapshot = f"{project_map_md}\n\n{_collect_repo_snapshot(run_dir)}"
             if sage_block:
@@ -1414,6 +1450,46 @@ class PipelineEngine:
                 )
                 return block, len(lines)
 
+            cut_escalated = False
+
+            async def _escalate_repeated_failure(reason: str, evidence: str) -> bool:
+                """Kısır döngüde bir kez farklı modele danışır; devam edilebilirse True."""
+                nonlocal cut_escalated, max_cycles, last_report
+                if cut_escalated:
+                    return False
+                cut_escalated = True
+                stage = None
+                if advisor and call_counts.get(advisor.role, 0) < advisor.max_calls_per_run:
+                    stage = advisor
+                elif "fixer" in by_role:
+                    stage = by_role["fixer"]
+                elif uncensored_stage:
+                    stage = uncensored_stage
+                if stage is None:
+                    return False
+                try:
+                    advice = await self._call_chat_stage(
+                        stage,
+                        f"Kısır döngü: {reason}\n\nKanıt:\n{evidence[-3000:]}\n\n"
+                        "Aynı çözümü tekrarlama. Kök nedeni farklı bir açıdan teşhis et ve uygulanabilir yeni bir strateji ver.",
+                        call_counts,
+                        task_id=task_id,
+                        project_id=proj_id,
+                        uncensored_fallback=uncensored_stage,
+                        on_log=on_log,
+                    )
+                except Exception as exc:
+                    await self._log(task_id, f"[loop-guard] Kurtarma danışmanı çağrılamadı: {exc}", on_log)
+                    return False
+                last_report = f"YENİ STRATEJİ ({stage.label}):\n{advice}"
+                max_cycles += 1
+                await self._log(
+                    task_id,
+                    f"[loop-guard] Tekrar tespit edildi; {stage.label} yeni strateji önerdi, zincir bir tur daha deniyor.",
+                    on_log,
+                )
+                return True
+
             cycle = 0
             while cycle < max_cycles:
                 cycle += 1
@@ -1455,7 +1531,8 @@ class PipelineEngine:
                         f"Main Goal:\n{working_goal}{requirements_block}{live_user_block}\n\n"
                         f"WORKSPACE TREE (single source of truth; read files only when needed):\n"
                         f"{workspace_tree(run_dir)}\n"
-                        f"{docs_block[:6000]}\n\n"
+                        f"{docs_block[:6000]}"
+                        f"{image_capability_note}\n\n"
                         f"Completed TODOs so far:\n{done_summary}\n\n"
                         f"Current State / Latest Report:\n{last_report[:3200]}\n\n"
                         "Assign concrete TODO items for this cycle with tailored prompts using: "
@@ -1476,6 +1553,9 @@ class PipelineEngine:
                         on_log=on_log,
                     )
                     seen_user_prompt_count = current_user_prompt_count
+                    self.store.update_task_metadata(
+                        task_id, {"consumed_user_prompts": seen_user_prompt_count}
+                    )
                     if "ALL_DONE" in plan_text.upper() and cycle > 1 and consecutive_failures == 0 and not has_new_user_prompt:
                         await self._log(
                             task_id,
@@ -1523,7 +1603,12 @@ class PipelineEngine:
                         step["status"] = "running"
                         self.store.set_steps(task_id, master_todos)
                         tailored = str(step.get("custom_prompt") or "").strip()
-                        step_user_block, _ = _format_live_user_prompts()
+                        step_user_block, step_user_count = _format_live_user_prompts()
+                        if step_user_count > seen_user_prompt_count:
+                            seen_user_prompt_count = step_user_count
+                            self.store.update_task_metadata(
+                                task_id, {"consumed_user_prompts": seen_user_prompt_count}
+                            )
                         generated_assets = [
                             t.split("Görsel üretildi: ", 1)[1]
                             for t in all_completed_titles
@@ -1552,6 +1637,10 @@ class PipelineEngine:
                                 if code != 0:
                                     raise RuntimeError(f"Kodlayıcı süreci {code} çıkış koduyla bitti.")
                             elif role_name == "illustrator":
+                                if not image_ready:
+                                    raise RuntimeError(
+                                        "Görsel motoru hazır değil (model indiriliyor); [illustrator] TODO'su atlandı."
+                                    )
                                 generated_assets = await self._run_image_step(
                                     task_id, run_dir, stage_obj, step, on_log
                                 )
@@ -1662,6 +1751,8 @@ class PipelineEngine:
                     )
                     loop_res = loop_guard.observe("acceptance-gap", review)
                     if loop_res.action == "cut":
+                        if await _escalate_repeated_failure(loop_res.reason, review):
+                            continue
                         await self._log(task_id, f"[loop-guard] Kabul döngüsü kesildi: {loop_res.reason}", on_log)
                         self.store.update_status(task_id, "failed", current_stage="acceptance-loop-cut")
                         return "failed"
@@ -1670,6 +1761,8 @@ class PipelineEngine:
                 consecutive_failures += 1
                 loop_res = loop_guard.observe(f"cycle-test", test_out)
                 if loop_res.action == "cut":
+                    if await _escalate_repeated_failure(loop_res.reason, test_out):
+                        continue
                     await self._log(task_id, f"[loop-guard] Kısır döngü kesildi: {loop_res.reason}", on_log)
                     self.memory.remember(project_key, "loop-cut", task["goal"][:100], f"{loop_res.reason}\n{test_out[:600]}")
                     self.store.update_status(task_id, "failed", current_stage="loop-cut")

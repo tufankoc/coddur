@@ -226,24 +226,48 @@ def create_app() -> FastAPI:
                     finally:
                         launched_task_ids.discard(current_id)
 
-                    # Otomatik tekrar: proje ayarında N tekrar varsa başarılı görevden sonra
-                    # aynı hedefi iyileştirme talimatıyla yeniden kuyruğa ekle.
+                    # Otomatik devam: görev bitmeden gelen ve işlenmeyen ek promptlar ile
+                    # proje ayarındaki otomatik tekrar sayısı yeni bir göreve dönüşür.
                     fresh_current = store.get_task(current_id) or {}
                     current_meta = fresh_current.get("metadata") or {}
                     repeat_left = int(current_meta.get("repeat_left") or 0)
-                    if fresh_current.get("status") == "completed" and repeat_left > 0 and current_meta.get("mode") != "single_aider":
+                    prompts = current_meta.get("user_prompts") or []
+                    consumed = int(current_meta.get("consumed_user_prompts") or 0)
+                    pending_prompts = [
+                        str(p.get("prompt") or "").strip()
+                        for p in prompts[consumed:]
+                        if isinstance(p, dict) and str(p.get("prompt") or "").strip()
+                    ]
+                    wants_repeat = fresh_current.get("status") == "completed" and repeat_left > 0
+                    if current_meta.get("mode") != "single_aider" and (wants_repeat or pending_prompts):
+                        extra = ""
+                        if pending_prompts:
+                            extra = (
+                                "\n\nKULLANICI EK TALİMATLARI (görev bitmeden geldi, mutlaka uygula):\n"
+                                + "\n".join(f"- {p}" for p in pending_prompts)
+                            )
+                        follow_meta = {
+                            k: v
+                            for k, v in current_meta.items()
+                            if k not in ("user_prompts", "consumed_user_prompts")
+                        }
+                        follow_meta["repeat_left"] = max(0, repeat_left - 1) if wants_repeat else repeat_left
                         follow = store.create_task(
-                            goal=(fresh_current.get("goal") or "")
-                            + "\n\nOTOMATİK TEKRAR: Önceki çıktıyı gözden geçir, eksikleri tamamla ve kaliteyi iyileştir.",
+                            goal=(fresh_current.get("goal") or "") + extra,
                             profile=fresh_current.get("profile") or config.default_profile,
                             workspace=fresh_current.get("workspace") or "",
                             test_cmd=fresh_current.get("test_cmd") or "",
                             project_id=fresh_current.get("project_id") or "",
-                            metadata={**current_meta, "repeat_left": repeat_left - 1},
+                            metadata=follow_meta,
                         )
+                        reasons = []
+                        if pending_prompts:
+                            reasons.append(f"{len(pending_prompts)} işlenmemiş ek talimat")
+                        if wants_repeat:
+                            reasons.append(f"{repeat_left - 1} tekrar kaldı")
                         store.append_log(
                             current_id,
-                            f"[repeat] Otomatik tekrar kuyruğa eklendi: {follow['id']} ({repeat_left - 1} tekrar kaldı)",
+                            f"[followup] Yeni görev kuyruğa eklendi: {follow['id']} ({', '.join(reasons)})",
                         )
 
                     # Bitince kuyrukta ("queued") bekleyen sıradaki görevi otomatik başlat

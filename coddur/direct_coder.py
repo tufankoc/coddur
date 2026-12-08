@@ -161,7 +161,13 @@ def parse_file_blocks(reply: str) -> List[Tuple[str, str]]:
         end = headers[idx + 1].start() if idx + 1 < len(headers) else len(text)
         segment = text[start:end]
         fence = FENCE_RE.search(segment)
-        content = fence.group(2) if fence else segment
+        if fence:
+            content = fence.group(2)
+        elif "```" in segment:
+            # Açılmış ama kapanmamış kod bloğu: yarım içerik asla diske yazılmaz.
+            continue
+        else:
+            content = segment
         content = content.strip("\n")
         if content:
             result.append((safe, content + ("\n" if not content.endswith("\n") else "")))
@@ -209,17 +215,9 @@ class NoFileBlocks(ProviderError):
     """Model yanıtı geçerli dosya bloğu içermediğinde fırlatılır."""
 
 
-def _reject_truncated_reply(reply: str) -> None:
-    """Yarım kalmış (kapanmamış kod bloğu olan) yanıtı diske yazmadan reddeder.
-
-    `max_tokens` sınırına takılan modeller yarım dosya içeriği üretebiliyor;
-    bunu diske yazmak mevcut dosyayı bozardı.
-    """
-    if reply.count("```") % 2 != 0:
-        raise ProviderError(
-            "Model yanıtı yarım kaldı (kapanmamış kod bloğu) — dosyalar güvenlik için yazılmadı. "
-            "max_tokens değerini artırın veya görevi daha küçük parçalara bölün."
-        )
+def _is_truncated(reply: str) -> bool:
+    """Yanıt token limitinde kesilmiş mi? (kapanmamış kod bloğu = yarım yanıt)"""
+    return reply.count("```") % 2 != 0
 
 
 DIRECT_SYSTEM_PROMPT = (
@@ -290,9 +288,9 @@ async def direct_edit(
         max_tokens=max_tokens or provider.max_output_tokens,
         extra_body=extra_body or None,
     )
-    _reject_truncated_reply(reply)
+    truncated = _is_truncated(reply)
     blocks = parse_file_blocks(reply)
-    if not blocks:
+    if not blocks and not truncated:
         # Tek seferlik onarım turu: model formatı kaçırdıysa net biçimde tekrar iste.
         repair_messages = messages + [
             {"role": "assistant", "content": reply[:4000]},
@@ -314,12 +312,17 @@ async def direct_edit(
             max_tokens=max_tokens or provider.max_output_tokens,
             extra_body=extra_body or None,
         )
-        _reject_truncated_reply(reply)
+        truncated = _is_truncated(reply)
         if "NO_CHANGES" in reply.upper() and not parse_file_blocks(reply):
             return reply, []
         blocks = parse_file_blocks(reply)
 
     if not blocks:
+        if truncated:
+            raise ProviderError(
+                "Model yanıtı token limitinde kesildi ve tamamlanmış dosya bloğu yok; "
+                "max_tokens değerini artırın veya görevi daha küçük parçalara bölün."
+            )
         raise NoFileBlocks(
             f"{provider.label}/{model}: yanıt dosya bloğu içermiyor "
             f"(ilk 180 karakter: {reply.strip()[:180]!r})"
