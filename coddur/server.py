@@ -117,6 +117,40 @@ def create_app() -> FastAPI:
     engine = PipelineEngine(config=config, store=store)
     windows_node = WindowsNodeController()
     ws_clients: Dict[str, Set[WebSocket]] = {}
+    active_worker_ref: Dict[str, Optional[asyncio.Task[Any]]] = {"task": None}
+
+    # Önceki oturumdan 'running' kalmış hayalet (zombie) görevleri temizle ki kuyruk kilitlenmesin
+    for stale in store.list_tasks(limit=100):
+        if stale.get("status") == "running":
+            store.update_status(stale["id"], "stopped")
+            store.append_log(
+                stale["id"],
+                "Önceki sunucu oturumu kapandığı için yarım kalan görev durduruldu.",
+            )
+
+    async def _win_get(path: str, timeout: float = 3.5) -> Optional[Dict[str, Any]]:
+        if os.name == "nt":
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.get(f"{windows_node.coddur_url}{path}")
+                if r.status_code == 200:
+                    return r.json()
+        except Exception:
+            return None
+        return None
+
+    async def _win_post(path: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 6.0) -> Optional[Dict[str, Any]]:
+        if os.name == "nt":
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.post(f"{windows_node.coddur_url}{path}", json=payload or {})
+                if r.status_code == 200:
+                    return r.json()
+        except Exception:
+            return None
+        return None
 
     app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.3.0")
     app.state.config = config
@@ -145,26 +179,33 @@ def create_app() -> FastAPI:
         for ws in dead:
             ws_clients.get(task_id, set()).discard(ws)
 
+    def _is_worker_busy() -> bool:
+        worker = active_worker_ref.get("task")
+        return worker is not None and not worker.done()
+
     def _launch_local_task(task: Dict[str, Any]) -> None:
         async def _run_and_drain_queue(first_task: Dict[str, Any]) -> None:
-            current = first_task
-            while current:
-                mode = current.get("metadata", {}).get("mode", "pipeline")
-                if mode == "single_aider":
-                    await orchestrator.run_task(
-                        current["id"],
-                        on_log=lambda line, tid=current["id"]: broadcast(tid, line),
-                    )
-                else:
-                    await engine.run_pipeline_task(
-                        current["id"],
-                        on_log=lambda line, tid=current["id"]: broadcast(tid, line),
-                    )
-                # Bitince kuyrukta ("queued") bekleyen sıradaki görev varsa otomatik başlat
-                queued = [t for t in reversed(store.list_tasks(limit=30)) if t["status"] == "queued"]
-                current = queued[0] if queued else None
+            current: Optional[Dict[str, Any]] = first_task
+            try:
+                while current:
+                    mode = current.get("metadata", {}).get("mode", "pipeline")
+                    if mode == "single_aider":
+                        await orchestrator.run_task(
+                            current["id"],
+                            on_log=lambda line, tid=current["id"]: broadcast(tid, line),
+                        )
+                    else:
+                        await engine.run_pipeline_task(
+                            current["id"],
+                            on_log=lambda line, tid=current["id"]: broadcast(tid, line),
+                        )
+                    # Bitince kuyrukta ("queued") bekleyen sıradaki görev varsa otomatik başlat
+                    queued = [t for t in reversed(store.list_tasks(limit=30)) if t["status"] == "queued"]
+                    current = queued[0] if queued else None
+            finally:
+                active_worker_ref["task"] = None
 
-        asyncio.create_task(_run_and_drain_queue(task))
+        active_worker_ref["task"] = asyncio.create_task(_run_and_drain_queue(task))
 
     provider_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
 
@@ -479,7 +520,19 @@ def create_app() -> FastAPI:
 
     @app.get("/api/tasks")
     async def list_tasks() -> dict:
-        return {"tasks": store.list_tasks()}
+        local_tasks = store.list_tasks()
+        remote_data = await _win_get("/api/tasks")
+        if not remote_data:
+            return {"tasks": local_tasks}
+        seen = {t["id"] for t in local_tasks}
+        merged = list(local_tasks)
+        for rt in remote_data.get("tasks") or []:
+            if rt.get("id") not in seen:
+                rt = dict(rt)
+                rt["remote_host"] = "windows_5060"
+                merged.append(rt)
+        merged.sort(key=lambda t: t.get("created_at") or "", reverse=True)
+        return {"tasks": merged}
 
     @app.post("/api/tasks")
     async def create_task(req: CreateTaskRequest) -> dict:
@@ -493,6 +546,7 @@ def create_app() -> FastAPI:
                 raise HTTPException(status_code=503, detail=wake.get("message", "Windows 5060 erişilemiyor"))
             forward_payload = req.model_dump()
             forward_payload["target_host"] = "local"
+            forward_payload["workspace"] = None  # Windows kendi workspaces/<slug> yolunu oluştursun
             if project and not forward_payload.get("repo_url"):
                 forward_payload["repo_url"] = project["repo_url"]
             if project and not forward_payload.get("test_cmd"):
@@ -513,7 +567,18 @@ def create_app() -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        workspace = req.workspace or (project["workspace"] if project else str(DEFAULT_WORKSPACES_DIR / "default"))
+        repo_url = (req.repo_url or (project["repo_url"] if project else "")).strip()
+        if req.workspace:
+            workspace = req.workspace
+        elif project:
+            workspace = project["workspace"]
+        elif repo_url:
+            tail = repo_url.rstrip("/").split("/")[-1]
+            slug_raw = tail[:-4] if tail.endswith(".git") else tail
+            slug = "".join(c if (c.isascii() and (c.isalnum() or c in "-_")) else "-" for c in slug_raw.lower()).strip("-") or "default"
+            workspace = str(DEFAULT_WORKSPACES_DIR / slug)
+        else:
+            workspace = str(DEFAULT_WORKSPACES_DIR / "default")
         test_cmd = req.test_cmd or (project["test_cmd"] if project else "")
         merged_pipeline = [
             s.model_dump()
@@ -530,15 +595,13 @@ def create_app() -> FastAPI:
             project_id=req.project_id,
             metadata={
                 "mode": req.mode,
-                "repo_url": req.repo_url or (project["repo_url"] if project else ""),
+                "repo_url": repo_url,
                 "pipeline": merged_pipeline,
             },
         )
 
-        if req.start_immediately:
-            running_now = [t for t in store.list_tasks(limit=20) if t["status"] == "running"]
-            if not running_now:
-                _launch_local_task(task)
+        if req.start_immediately and not _is_worker_busy():
+            _launch_local_task(task)
         return task
 
     @app.post("/api/projects/{project_id}/run")
@@ -568,40 +631,78 @@ def create_app() -> FastAPI:
     @app.get("/api/tasks/{task_id}")
     async def get_task(task_id: str) -> dict:
         task = store.get_task(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="Görev bulunamadı")
-        return task
+        if task:
+            return task
+        remote_task = await _win_get(f"/api/tasks/{task_id}")
+        if remote_task:
+            remote_task["remote_host"] = "windows_5060"
+            return remote_task
+        raise HTTPException(status_code=404, detail="Görev bulunamadı")
 
     @app.post("/api/tasks/{task_id}/start")
     async def start_task(task_id: str) -> dict:
         task = store.get_task(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="Görev bulunamadı")
-        _launch_local_task(task)
-        return {"started": True, "task_id": task_id}
+        if task:
+            if not _is_worker_busy():
+                _launch_local_task(task)
+            return {"started": True, "task_id": task_id}
+        remote_res = await _win_post(f"/api/tasks/{task_id}/start")
+        if remote_res:
+            return remote_res
+        raise HTTPException(status_code=404, detail="Görev bulunamadı")
 
     @app.post("/api/tasks/{task_id}/stop")
     async def stop_task(task_id: str) -> dict:
         stopped_orch = await orchestrator.stop_task(task_id)
         stopped_eng = engine.request_stop(task_id)
-        return {"stopped": stopped_orch or stopped_eng, "task_id": task_id}
+        if stopped_orch or stopped_eng:
+            return {"stopped": True, "task_id": task_id}
+        remote_res = await _win_post(f"/api/tasks/{task_id}/stop")
+        if remote_res:
+            return remote_res
+        return {"stopped": False, "task_id": task_id}
 
     @app.get("/api/tasks/{task_id}/messages")
     async def task_messages(task_id: str) -> dict:
-        return {"messages": store.list_agent_messages(task_id=task_id)}
+        msgs = store.list_agent_messages(task_id=task_id)
+        if msgs or store.get_task(task_id):
+            return {"messages": msgs}
+        remote_msgs = await _win_get(f"/api/tasks/{task_id}/messages")
+        if remote_msgs:
+            return remote_msgs
+        return {"messages": []}
 
     @app.get("/api/projects/{project_id}/messages")
     async def project_messages(project_id: str) -> dict:
-        return {"messages": store.list_agent_messages(project_id=project_id)}
+        msgs = store.list_agent_messages(project_id=project_id)
+        if msgs:
+            return {"messages": msgs}
+        remote_msgs = await _win_get(f"/api/projects/{project_id}/messages")
+        if remote_msgs:
+            return remote_msgs
+        return {"messages": []}
 
     @app.get("/api/messages")
     async def all_messages() -> dict:
-        return {"messages": store.list_agent_messages(limit=80)}
+        local_msgs = store.list_agent_messages(limit=80)
+        remote_data = await _win_get("/api/messages")
+        if not remote_data:
+            return {"messages": local_msgs}
+        seen = {m.get("id") for m in local_msgs}
+        merged = list(local_msgs)
+        for rm in remote_data.get("messages") or []:
+            if rm.get("id") not in seen:
+                merged.append(rm)
+        merged.sort(key=lambda m: m.get("created_at") or "", reverse=True)
+        return {"messages": merged[:80]}
 
     @app.get("/api/tasks/{task_id}/advisor-packet")
     async def advisor_packet(task_id: str) -> dict:
         task = store.get_task(task_id)
         if not task:
+            remote_pkt = await _win_get(f"/api/tasks/{task_id}/advisor-packet")
+            if remote_pkt:
+                return remote_pkt
             raise HTTPException(status_code=404, detail="Görev bulunamadı")
         recent = [entry["msg"] for entry in task["logs"]]
         return {
@@ -613,11 +714,34 @@ def create_app() -> FastAPI:
     async def task_ws(websocket: WebSocket, task_id: str) -> None:
         await websocket.accept()
         ws_clients.setdefault(task_id, set()).add(websocket)
+        is_remote = store.get_task(task_id) is None and os.name != "nt"
+
+        async def _relay_remote_logs() -> None:
+            sent_count = 0
+            while True:
+                await asyncio.sleep(1.5)
+                remote_task = await _win_get(f"/api/tasks/{task_id}", timeout=3.0)
+                if not remote_task:
+                    continue
+                logs = remote_task.get("logs") or []
+                if len(logs) > sent_count:
+                    for entry in logs[sent_count:]:
+                        await websocket.send_json({"task_id": task_id, "msg": entry.get("msg", "")})
+                    sent_count = len(logs)
+                if remote_task.get("status") in ("completed", "failed", "stopped") and sent_count >= len(logs):
+                    break
+
+        relay_task: Optional[asyncio.Task[Any]] = None
+        if is_remote:
+            relay_task = asyncio.create_task(_relay_remote_logs())
         try:
             while True:
                 await websocket.receive_text()
         except WebSocketDisconnect:
             ws_clients.get(task_id, set()).discard(websocket)
+        finally:
+            if relay_task and not relay_task.done():
+                relay_task.cancel()
 
     return app
 
