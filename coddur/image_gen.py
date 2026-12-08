@@ -100,6 +100,27 @@ def is_uncensored_model(name: str) -> bool:
     return any(marker in lowered for marker in UNCENSORED_MARKERS)
 
 
+# +18 istekler serbesttir ANCAK yalnızca yetişkinler için. Reşit olmayanı ima eden
+# bir ifade cinsel içerikle aynı promptta geçerse görsel üretilmez (sert sınır).
+_MINOR_MARKERS = (
+    "child", "children", "kid", "kids", "minor", "underage", "teen", "teenager",
+    "boy", "girl", "baby", "toddler", "schoolgirl", "loli", "shota",
+    "çocuk", "cocuk", "kiz cocugu", "kız çocuğu", "bebek", "ergen", "genç kız",
+)
+_SEXUAL_MARKERS = (
+    "+18", "18+", "nsfw", "nude", "naked", "sex", "sexual", "explicit", "porn",
+    "erotic", "topless", "lingerie", "çıplak", "ciplak", "seksi", "cinsel", "erotik",
+)
+
+
+def prompt_safety_block(prompt: str) -> str:
+    """Üretilmemesi gereken prompt için gerekçe döndürür; temizse boş string."""
+    lowered = (prompt or "").lower()
+    if any(m in lowered for m in _MINOR_MARKERS) and any(s in lowered for s in _SEXUAL_MARKERS):
+        return "Reşit olmayan kişi + cinsel içerik kombinasyonu engellendi (yalnızca yetişkin içerik serbest)."
+    return ""
+
+
 def scan_image_models() -> List[Dict[str, Any]]:
     """`models/image/` altında gerçekten kullanılabilir tüm görsel modelleri listeler."""
     models: List[Dict[str, Any]] = []
@@ -339,6 +360,10 @@ def generate_image(
             "Hiç görsel modeli kurulu değil."
             + (f" {hint}" if hint else " Önce modelleri indirin.")
         )
+
+    blocked = prompt_safety_block(prompt)
+    if blocked:
+        raise RuntimeError(blocked)
 
     if unload_llm_first:
         try:

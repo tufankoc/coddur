@@ -70,6 +70,8 @@ class RunProjectRequest(BaseModel):
     goal: str = ""
     target_host: Optional[str] = None
     start_immediately: bool = True
+    # Ana ekrandaki hızlı model seçimleri (ör. NVIDIA) kayıtlı pipeline'ı ezsin.
+    pipeline: Optional[List[Dict[str, Any]]] = None
 
 
 class LMModelActionRequest(BaseModel):
@@ -151,7 +153,7 @@ def create_app() -> FastAPI:
             return None
         return None
 
-    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.4.0")
+    app = FastAPI(title="Coddur — 5060 Hibrit Orkestratör", version="0.5.0")
     app.state.config = config
     app.state.store = store
     app.state.orchestrator = orchestrator
@@ -689,7 +691,7 @@ def create_app() -> FastAPI:
             test_cmd=proj.get("test_cmd") or "auto",
             mode="pipeline",
             target_host=req.target_host or proj.get("target_host") or "local",
-            pipeline=proj.get("pipeline") or None,
+            pipeline=req.pipeline or proj.get("pipeline") or None,
             start_immediately=req.start_immediately,
         )
         created = await create_task(task_req)

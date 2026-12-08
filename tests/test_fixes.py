@@ -19,6 +19,7 @@ from coddur.engine import (
 )
 from coddur.memory import SageMemory
 from coddur.orchestrator import build_aider_command
+from coddur.pipeline import AgentStage
 from coddur.providers import ProviderError, ResolvedProvider
 from coddur.store import TaskStore
 from coddur.worktree import cleanup_task_worktree, create_task_worktree, finalize_task_worktree
@@ -138,6 +139,102 @@ def test_missing_models_auto_start_install_on_windows(monkeypatch: pytest.Monkey
     assert "başlatıldı" in str(exc.value)
 
 
+def test_append_user_prompt_records_agent_message(tmp_path: Path) -> None:
+    """Canlı ek prompt eskiden `add_agent_message` yüzünden AttributeError veriyordu."""
+    store = TaskStore(tmp_path / "t.db")
+    task = store.create_task(goal="a", profile="p", workspace=str(tmp_path / "ws"))
+
+    entry = store.append_user_prompt(task["id"], "Butonu kırmızı yap")
+    assert entry is not None and entry["prompt"] == "Butonu kırmızı yap"
+    assert [p["prompt"] for p in store.get_user_prompts(task["id"])] == ["Butonu kırmızı yap"]
+    messages = store.list_agent_messages(task_id=task["id"])
+    assert messages[-1]["role"] == "user"
+    assert messages[-1]["note"] == "live_steering"
+
+
+def test_illustrator_splits_multiple_prompts_and_picks_mode() -> None:
+    prompts = PipelineEngine._split_image_prompts(
+        "Ev", "1. modern house exterior\n- warm interior living room"
+    )
+    assert prompts == ["modern house exterior", "warm interior living room"]
+    assert PipelineEngine._split_image_prompts("Ev", "exterior || interior ;; aerial") == [
+        "exterior",
+        "interior",
+        "aerial",
+    ]
+    assert PipelineEngine._split_image_prompts("Tek başlık", "") == ["Tek başlık"]
+    assert PipelineEngine._image_mode_for("sansürsüz portre") == "uncensored"
+    assert PipelineEngine._image_mode_for("+18 adult photos") == "uncensored"
+    assert PipelineEngine._image_mode_for("normal manzara") == "normal"
+
+
+def test_illustrator_step_generates_multiple_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coddur import engine as engine_module
+
+    store = TaskStore(tmp_path / "t.db")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    task = store.create_task(goal="g", profile="p", workspace=str(workspace))
+    engine = PipelineEngine(load_config(), store, memory=SageMemory(tmp_path / "sage.db"))
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_gen(prompt, mode, width, height, negative, out_dir, unload, model_id):
+        calls.append((prompt, mode))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"img{len(calls)}.png"
+        path.write_bytes(b"png")
+        return {
+            "ok": True,
+            "filename": path.name,
+            "path": str(path),
+            "mode": mode,
+            "model": "fake-model",
+            "model_kind": "checkpoint",
+            "duration_ms": 1,
+        }
+
+    monkeypatch.setattr(engine_module, "generate_image", fake_gen)
+    stage = AgentStage(role="illustrator", label="Ill", provider="lmstudio", model="m")
+    step = {"title": "Ev görselleri", "custom_prompt": "exterior view\ninterior view"}
+
+    produced = asyncio.run(engine._run_image_step(task["id"], workspace, stage, step, None))
+
+    assert len(produced) == 2
+    assert calls == [("exterior view", "normal"), ("interior view", "normal")]
+    assert all((workspace / p).exists() for p in produced)
+
+
+def test_minor_sexual_prompts_are_blocked_but_adults_allowed() -> None:
+    assert image_gen.prompt_safety_block("nude child on the beach +18")
+    assert image_gen.prompt_safety_block("teen girl lingerie")
+    assert image_gen.prompt_safety_block("family having dinner in a modern house") == ""
+    assert image_gen.prompt_safety_block("adult couple romantic portrait +18") == ""
+    assert image_gen.prompt_safety_block("modern 3D house exterior render") == ""
+
+
+def test_generate_image_blocks_minor_sexual_prompt_before_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(image_gen, "find_sd_binary", lambda: Path("sd-cli.exe"))
+    monkeypatch.setattr(
+        image_gen,
+        "resolve_image_model",
+        lambda mode, model_id=None: {
+            "kind": "checkpoint",
+            "id": "x.safetensors",
+            "name": "x",
+            "path": "x.safetensors",
+            "uncensored": True,
+            "size_gb": 1.0,
+        },
+    )
+    with pytest.raises(RuntimeError, match="engellendi"):
+        image_gen.generate_image("nude child", "uncensored")
+
+
 def test_aider_command_receives_chat_files() -> None:
     cfg = load_config()
     cmd = build_aider_command(
@@ -233,7 +330,10 @@ def test_pipeline_end_to_end_merges_output_to_workspace(tmp_path: Path, monkeypa
         if stage.role == "researcher":
             return "empty repo"
         if stage.role == "lead":
-            return "1. [coder] hello.py oluştur | PROMPT: create hello.py"
+            return (
+                "1. [illustrator] Ev görseli | PROMPT: modern house exterior || warm interior\n"
+                "2. [coder] hello.py oluştur | PROMPT: create hello.py"
+            )
         if stage.role == "acceptance":
             return "ACCEPTED"
         return "ok"
@@ -242,15 +342,83 @@ def test_pipeline_end_to_end_merges_output_to_workspace(tmp_path: Path, monkeypa
         (Path(run_dir) / "hello.py").write_text("print('hi')\n", encoding="utf-8")
         return 0
 
+    def fake_image(prompt, mode, width, height, negative, out_dir, unload, model_id):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"{len(list(out_dir.glob('*.png'))) + 1}.png"
+        path.write_bytes(b"png")
+        return {
+            "ok": True,
+            "filename": path.name,
+            "path": str(path),
+            "mode": mode,
+            "model": "fake",
+            "model_kind": "checkpoint",
+            "duration_ms": 1,
+        }
+
+    from coddur import engine as engine_module
+
+    monkeypatch.setattr(engine, "_call_chat_stage", fake_chat)
+    monkeypatch.setattr(engine, "_run_coder_step", fake_coder)
+    monkeypatch.setattr(engine_module, "generate_image", fake_image)
+
+    result = asyncio.run(engine.run_pipeline_task(task["id"]))
+
+    assert result == "completed"
+    assert (workspace / "hello.py").read_text(encoding="utf-8") == "print('hi')\n"
+    assert len(list((workspace / "assets" / "generated").glob("*.png"))) == 2
+    assert store.get_task(task["id"])["status"] == "completed"
+    assert (workspace / ".coddur" / "reports" / f"{task['id']}.md").exists()
+
+
+def test_live_user_prompt_reenters_the_chain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Görev sürerken yazılan ek prompt bir sonraki turun Baş Komutan bağlamına girer."""
+    store = TaskStore(tmp_path / "t.db")
+    workspace = tmp_path / "ws"
+    _init_repo(workspace)
+    project = store.create_project(
+        name="demo", workspace=str(workspace), brief="- başlık mavi olsun", test_cmd="auto"
+    )
+    task = store.create_task(
+        goal="sayfa yap",
+        profile="hybrid_27b_14b",
+        workspace=str(workspace),
+        project_id=project["id"],
+        metadata={"mode": "pipeline"},
+    )
+    engine = PipelineEngine(load_config(), store, memory=SageMemory(tmp_path / "sage.db"))
+
+    lead_prompts: list[str] = []
+    injected = False
+
+    async def fake_chat(stage, prompt, counts, **kwargs):
+        nonlocal injected
+        if stage.role == "researcher":
+            return "repo"
+        if stage.role == "lead":
+            lead_prompts.append(prompt)
+            if not injected:
+                injected = True
+                # Görev çalışırken kullanıcı yeni bir talimat gönderiyor
+                store.append_user_prompt(task["id"], "Başlığı mavi yap")
+            return "1. [coder] başlık | PROMPT: add heading"
+        if stage.role == "acceptance":
+            return "GAPS: still missing" if len(lead_prompts) < 2 else "ACCEPTED"
+        return "ok"
+
+    async def fake_coder(task_id, run_dir, coder, instruction, test_cmd, on_log, **kwargs):
+        (Path(run_dir) / "index.html").write_text("<h1>hi</h1>\n", encoding="utf-8")
+        return 0
+
     monkeypatch.setattr(engine, "_call_chat_stage", fake_chat)
     monkeypatch.setattr(engine, "_run_coder_step", fake_coder)
 
     result = asyncio.run(engine.run_pipeline_task(task["id"]))
 
     assert result == "completed"
-    assert (workspace / "hello.py").read_text(encoding="utf-8") == "print('hi')\n"
-    assert store.get_task(task["id"])["status"] == "completed"
-    assert (workspace / ".coddur" / "reports" / f"{task['id']}.md").exists()
+    assert len(lead_prompts) >= 2
+    assert "USER LIVE ADDITIONAL PROMPTS" in lead_prompts[1]
+    assert "Başlığı mavi yap" in lead_prompts[1]
 
 
 def test_coder_with_no_output_cannot_fake_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

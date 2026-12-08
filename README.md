@@ -4,7 +4,8 @@ RTX 5060 (8 GB VRAM) + LM Studio + NVIDIA NIM ücretsiz bulut + Aider tabanlı h
 
 ## Mimari
 
-- **Ajan Zinciri:** Çevirmen (TR → EN) → Araştırmacı → Baş Komutan (TODO planı) → Kodlayıcı → Tester → Fixer/Danışman döngüsü. Her turda testler çalışır; proje gereklilikleri (brief) tamamlanana kadar zincir devam eder.
+- **Ajan Zinciri:** Çevirmen (TR → EN) → Araştırmacı → Baş Komutan (TODO planı) → Kodlayıcı / Görsel Üretici → Tester → Fixer/Danışman döngüsü. Her turda testler çalışır; proje gereklilikleri (brief) tamamlanana kadar zincir devam eder.
+- **Canlı Yönlendirme:** Görev çalışırken arayüzdeki "Ek Prompt" çubuğundan yeni talimat gönderebilirsiniz; talimat bir sonraki adım/turda Baş Komutan'a ve ilgili ajana öncelikli olarak enjekte edilir, zincir yeniden şekillenir. Görev bitmişse aynı çalışma dizininde devam turu açılır.
 - **Kodlama Motorları:**
   - **Aider** (yerel LM Studio): Architect/Editor modu, `--auto-test`, otomatik git commit.
   - **Doğrudan API** (bulut): Aider/litellm katmanı olmadan sağlayıcının sohbet uç noktasından tam dosya içerikleri alınır ve çalışma dizinine yazılır. NVIDIA NIM için varsayılan moddur.
@@ -26,6 +27,7 @@ RTX 5060 (8 GB VRAM) + LM Studio + NVIDIA NIM ücretsiz bulut + Aider tabanlı h
 - **Normal mod** FLUX kuruluysa onu kullanır; değilse elinizdeki ilk checkpoint'e (sansürsüz modeller dahil) otomatik düşer. **Sansürsüz mod** önce sansürsüz olarak işaretlenen modelleri seçer. Arayüzden belirli bir model de seçebilirsiniz.
 - Windows 5060 PC'de **Modelleri Kur / İndir** düğmesi `scripts/install_image_models.ps1` betiğini arka planda başlatır; kendi model URL'lerinizi betikteki `$ExtraModels` listesine ekleyebilirsiniz.
 - **Otomatik indirme:** Üretim başlatıldığında motor veya model eksikse Windows'ta indirme kendiliğinden arka planda başlar (çift indirme engellenir); durum sayfası ilerlemeyi otomatik tazeler.
+- **Zincir içi görsel ajanı:** Baş Komutan `[illustrator]` TODO'ları atadığında görseller otomatik üretilip projenin `assets/generated/` klasörüne yazılır. Tek TODO'da çoklu görsel için promptları `||` ile ayırın. +18/sansürsüz istekler sansürsüz model modunda çalışır; **yalnızca yetişkinler** için geçerlidir, reşit olmayan + cinsel içerik motor tarafından reddedilir.
 - Windows PC kapalıyken görsel üretimi bu makinede kurulu motor varsa yerelde denenir; yoksa net bir hata döner.
 
 ## Proje Gereklilikleri ile Otonom Çalışma

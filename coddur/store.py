@@ -380,7 +380,7 @@ class TaskStore:
             )
             proj_id = row["project_id"] or ""
         self.append_log(task_id, f"[user] Ek talimat: {clean}")
-        self.add_agent_message(
+        self.record_agent_message(
             task_id=task_id,
             project_id=proj_id,
             role="user",

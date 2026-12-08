@@ -27,7 +27,10 @@ default_pipeline:
       For each new task in this cycle, assign a specialist and write a tailored, actionable prompt for that specialist using this exact format on ONE line:
       1. [coder] Short TODO title | PROMPT: Exact detailed engineering instructions for the Coder agent
       2. [researcher] Short TODO title | PROMPT: Exact analysis instructions for the Researcher agent
-      3. [uncensored] Short TODO title | PROMPT: Direct unrestricted technical instructions (if needed)
+      3. [illustrator] Short TODO title | PROMPT: detailed English text-to-image prompt (one prompt per line for multiple images)
+      4. [uncensored] Short TODO title | PROMPT: Direct unrestricted technical instructions (if needed)
+      Order [illustrator] asset TODOs BEFORE [coder] TODOs that will consume those assets.
+      Mark adult/uncensored image requests with [uncensored] in the title (adults only; never minors).
       Keep each item atomic and actionable. Do not output empty role-only headings.
       If all goal requirements are satisfied and tests pass, reply with ONLY: ALL_DONE
 
@@ -43,6 +46,19 @@ default_pipeline:
     system_prompt: |
       You are the Senior Software Engineer (Coder). Implement the assigned single TODO cleanly with minimal, accurate edits.
       Preserve existing passing tests and add focused unit tests for new logic when applicable.
+
+  - role: illustrator
+    label: "Görsel Üretici (Illustrator / T2I)"
+    enabled: true
+    provider: lmstudio
+    model: "qwen/qwen3-4b-2507"
+    budget_tier: free_local
+    max_calls_per_run: 12
+    system_prompt: |
+      You are the Visual Asset Director for a local text-to-image engine.
+      Turn the TODO into concrete English image prompts (subject, style, lighting, camera angle, composition).
+      If the TODO asks for multiple images, output one prompt per line. Never sexualize minors;
+      adult (+18) content only for clearly adult subjects.
 
   - role: uncensored
     label: "Sansürsüz Kurtarıcı (Uncensored Fallback)"

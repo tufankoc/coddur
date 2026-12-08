@@ -455,6 +455,7 @@ async function runActiveProject() {
           goal: brief,
           target_host: hostSel ? hostSel.value : proj.target_host,
           start_immediately: true,
+          pipeline: readPipelineFromEditor(),
         }),
       },
       20000
@@ -1253,7 +1254,7 @@ async function sendExtraPrompt() {
         showToast("Proje için yeni ek görev başlatıldı.", "ok");
         await loadTasks();
         const tid = (res.task && res.task.task && res.task.task.id) || (res.task && res.task.id);
-        if (tid) selectTask(tid);
+        if (tid) watchTask(tid);
       } catch (e) {
         showToast("Gönderilemedi: " + e.message, "err");
       } finally {
@@ -1276,7 +1277,7 @@ async function sendExtraPrompt() {
     showToast(res.message || "Ek prompt gönderildi.", "ok");
     await loadTasks();
     if (res.mode === "started_followup" && res.task_id) {
-      selectTask(res.task_id);
+      watchTask(res.task_id);
     } else {
       await loadWarRoomMessages();
     }

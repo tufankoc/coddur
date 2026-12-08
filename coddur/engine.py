@@ -13,6 +13,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from coddur.config import CoddurConfig, DEFAULT_DATA_DIR, ModelProfile
 from coddur.direct_coder import NoFileBlocks, collect_workspace_files, direct_edit
 from coddur.guards import RepetitionGuard, review_workspace_diff
+from coddur.image_gen import generate_image
 from coddur.lmstudio import LMStudioBridge
 from coddur.memory import SageMemory
 from coddur.orchestrator import build_aider_command, build_aider_env
@@ -670,6 +671,93 @@ class PipelineEngine:
         )
         return 0
 
+    @staticmethod
+    def _split_image_prompts(title: str, custom_prompt: str) -> List[str]:
+        """Bir [illustrator] TODO'sundan tek veya çoklu görsel promptu çıkarır.
+
+        Çoklu görsel için satır sonu veya `||` / `;;` ayırıcısı kullanılabilir.
+        """
+        raw = (custom_prompt or "").strip()
+        if not raw:
+            return [title.strip()] if title.strip() else []
+        prompts: List[str] = []
+        for line in raw.splitlines():
+            for chunk in re.split(r"\s*(?:\|\||;;)\s*", line):
+                cleaned = re.sub(r"^\d+[\.\)]\s*", "", chunk.strip().lstrip("-*• ").strip())
+                if len(cleaned) >= 6:
+                    prompts.append(cleaned)
+        return prompts or [raw]
+
+    @staticmethod
+    def _image_mode_for(text: str) -> str:
+        """Metinde +18/sansürsüz izleri varsa sansürsüz model modunu seçer."""
+        lowered = (text or "").lower()
+        markers = (
+            "sansürsüz", "sansursuz", "uncensored", "+18", "18+", "nsfw", "nude",
+            "naked", "explicit", "çıplak", "ciplak", "erotik", "erotic", "porn",
+        )
+        return "uncensored" if any(m in lowered for m in markers) else "normal"
+
+    async def _run_image_step(
+        self,
+        task_id: str,
+        workspace: Path,
+        stage: AgentStage,
+        step: Dict[str, object],
+        on_log: Optional[LogCallback],
+    ) -> List[str]:
+        """[illustrator] TODO'sunu yerel T2I motoruyla çalıştırır (çoklu görsel desteği)."""
+        title = str(step.get("title") or "")
+        custom = str(step.get("custom_prompt") or "")
+        prompts = self._split_image_prompts(title, custom)[:6]
+        mode = self._image_mode_for(f"{title}\n{custom}")
+        out_dir = workspace / "assets" / "generated"
+        produced: List[str] = []
+
+        await self._log(task_id, f"[illustrator] {len(prompts)} görsel isteniyor (mod: {mode})...", on_log)
+        for i, prompt in enumerate(prompts, 1):
+            try:
+                result = await asyncio.to_thread(
+                    generate_image,
+                    prompt,
+                    mode,
+                    1024,
+                    1024,
+                    "",
+                    out_dir,
+                    i == 1,
+                    None,
+                )
+            except Exception as exc:
+                await self._log(task_id, f"[illustrator] {i}/{len(prompts)} üretilemedi: {exc}", on_log)
+                continue
+            try:
+                rel = str(Path(result["path"]).resolve().relative_to(workspace.resolve()))
+            except ValueError:
+                rel = str(result["path"])
+            produced.append(rel)
+            await self._log(
+                task_id,
+                f"[illustrator] {i}/{len(prompts)} üretildi ({result.get('model')} • {mode}): {rel}",
+                on_log,
+            )
+
+        if not produced:
+            raise RuntimeError("Hiç görsel üretilemedi (motor/model/PC erişimi veya güvenlik engeli).")
+
+        task_obj = self.store.get_task(task_id) or {}
+        self.store.record_agent_message(
+            task_id=task_id,
+            project_id=task_obj.get("project_id", ""),
+            role=stage.role,
+            label=stage.label,
+            model=stage.model,
+            prompt=custom or title,
+            response="\n".join(produced),
+            status="ok",
+        )
+        return produced
+
     async def _project_acceptance(
         self,
         lead_stage: Optional[AgentStage],
@@ -697,6 +785,15 @@ class PipelineEngine:
             pass
 
         files = [str(p.relative_to(run_dir)) for p in collect_workspace_files(run_dir)][:120]
+        asset_exts = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".mp4"}
+        try:
+            assets = [
+                str(p.relative_to(run_dir))
+                for p in sorted(run_dir.rglob("*"))
+                if p.is_file() and p.suffix.lower() in asset_exts
+            ][:40]
+        except Exception:
+            assets = []
         done = "\n".join(f"- [DONE] {t}" for t in completed_titles[-20:]) or "(none)"
 
         reviewer = lead_stage.model_copy(
@@ -721,6 +818,8 @@ class PipelineEngine:
             f"{diff_stat or '(no git diff)'}\n\n"
             "WORKSPACE FILES:\n"
             f"{chr(10).join(files)}\n\n"
+            "GENERATED MEDIA ASSETS (images etc.):\n"
+            f"{chr(10).join(assets) or '(none)'}\n\n"
             "Decide whether the requirements are fully met. Reply with EXACTLY one of:\n"
             "ACCEPTED\n"
             "GAPS: <short bullet list of concrete missing or incorrect items>"
@@ -1105,11 +1204,20 @@ class PipelineEngine:
                 )
                 return block, len(lines)
 
-            for cycle in range(1, max_cycles + 1):
+            cycle = 0
+            while cycle < max_cycles:
+                cycle += 1
                 if task_id in self._cancelled:
                     return "stopped"
 
                 live_user_block, current_user_prompt_count = _format_live_user_prompts()
+                if current_user_prompt_count > seen_user_prompt_count and cycle >= max_cycles:
+                    max_cycles += 1
+                    await self._log(
+                        task_id,
+                        f"[tur {cycle}] Yeni kullanıcı talimatı geldi; zincir bir tur daha uzatıldı (limit: {max_cycles}).",
+                        on_log,
+                    )
                 has_new_user_prompt = current_user_prompt_count > seen_user_prompt_count
                 if has_new_user_prompt:
                     await self._log(
@@ -1139,6 +1247,9 @@ class PipelineEngine:
                         f"Current State / Latest Report:\n{last_report[:3200]}\n\n"
                         "Assign concrete TODO items for this cycle with tailored prompts using: "
                         "`1. [coder] Short title | PROMPT: Exact instructions`. "
+                        "For visual assets use `N. [illustrator] Short title | PROMPT: detailed English image prompt` "
+                        "(separate multiple prompts with `||`; add [uncensored] for adult-only requests, never minors). "
+                        "Order [illustrator] asset TODOs before [coder] TODOs that consume them. "
                         "Cover every unmet requirement and user additional prompt above; do not repeat completed work. "
                         "If everything is complete and tests pass, reply ONLY: ALL_DONE."
                     )
@@ -1200,12 +1311,24 @@ class PipelineEngine:
                         self.store.set_steps(task_id, master_todos)
                         tailored = str(step.get("custom_prompt") or "").strip()
                         step_user_block, _ = _format_live_user_prompts()
+                        generated_assets = [
+                            t.split("Görsel üretildi: ", 1)[1]
+                            for t in all_completed_titles
+                            if t.startswith("Görsel üretildi: ")
+                        ]
+                        assets_block = (
+                            "\n\nGENERATED MEDIA ASSETS (relative paths you can reference in the project):\n"
+                            + "\n".join(f"- {a}" for a in generated_assets[-12:])
+                            if generated_assets
+                            else ""
+                        )
                         instruction = (
                             f"Cycle {cycle} — Main Goal: {working_goal}\n"
                             f"TODO #{step['index']}: {step['title']}\n"
                             + (f"\nCommander's Tailored Prompt:\n{tailored}" if tailored else "")
                             + requirements_block
                             + step_user_block
+                            + assets_block
                         )
                         if role_name == "coder":
                             coder_steps_run += 1
@@ -1214,6 +1337,12 @@ class PipelineEngine:
                                 code = await self._run_coder_step(task_id, run_dir, stage_obj, instruction, "", on_log)
                                 if code != 0:
                                     raise RuntimeError(f"Kodlayıcı süreci {code} çıkış koduyla bitti.")
+                            elif role_name == "illustrator":
+                                generated_assets = await self._run_image_step(
+                                    task_id, run_dir, stage_obj, step, on_log
+                                )
+                                for asset in generated_assets:
+                                    all_completed_titles.append(f"Görsel üretildi: {asset}")
                             else:
                                 await self._call_chat_stage(
                                     stage_obj,
@@ -1264,7 +1393,7 @@ class PipelineEngine:
                         self.store.update_status(task_id, "running", current_stage=f"tur-{cycle}:acceptance")
                         accepted, review = await self._project_acceptance(
                             by_role.get("lead"),
-                            project_brief,
+                            project_brief + _format_live_user_prompts()[0],
                             run_dir,
                             test_out,
                             all_completed_titles,
