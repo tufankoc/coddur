@@ -18,6 +18,19 @@ MAX_INSTRUCTIONS_CHARS = 3000
 MAX_MEMORY_CHARS = 2000
 MAX_MEMORY_LINES = 400
 
+# Her ajan promptuna eklenen değişmez süreklilik kuralları. "Silip baştan
+# yapalım" yaklaşımı yalnızca kullanıcı açıkça isterse ve tek dosya düzeyinde
+# geçerlidir; otonom zincir mevcut projenin üzerine ekleyerek ilerler.
+CONTINUITY_RULES = """PROJECT CONTINUITY RULES (non-negotiable):
+- NEVER delete the project, wipe the workspace, or "start over from scratch".
+- Keep existing files and user work. Read a file before changing it; edit incrementally.
+- NEVER run destructive commands: git reset --hard, git clean -fd, rm -rf, Remove-Item -Recurse, del /s, rmdir /s.
+- Deletion is the LAST RESORT. Only delete a single named file when the user explicitly asks for it; never bulk-delete.
+- If something is broken, fix or extend the existing implementation instead of replacing the whole project.
+- Preserve git history and existing branches; never rewrite or force-push history.
+(Türkçe: Projeyi asla silme/sıfırlama. Mevcut dosyaların üzerine ekleyerek devam et.
+Silme son çaredir; yalnızca kullanıcı açıkça isterse tek dosya silinir.)"""
+
 
 def ensure_directives(workspace: Path, project_name: str = "", brief: str = "") -> Dict[str, Path]:
     """Direktif dosyaları yoksa şablonla oluşturur (mevcut içeriğe asla dokunmaz)."""
@@ -37,7 +50,16 @@ def ensure_directives(workspace: Path, project_name: str = "", brief: str = "") 
             lines.append(f"## Proje: {project_name.strip()}")
         if brief.strip():
             lines += ["", "## Proje Gereklilikleri", brief.strip()]
-        lines += ["", "## Ek Kurallar", "- (buraya elle ekleyin)"]
+        lines += [
+            "",
+            "## Değişmez Kurallar",
+            "- Projeyi asla silme veya sıfırdan başlatma; mevcut dosyaların üzerine ekleyerek ilerle.",
+            "- `git reset --hard`, `git clean -fd`, `rm -rf`, `Remove-Item -Recurse`, `del /s` yasak.",
+            "- Silme son çaredir; yalnızca kullanıcı açıkça isterse tek dosya silinir.",
+            "",
+            "## Ek Kurallar",
+            "- (buraya elle ekleyin)",
+        ]
         instructions.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     memory = base / MEMORY_FILE

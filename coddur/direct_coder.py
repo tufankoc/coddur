@@ -109,8 +109,28 @@ def build_context(
     return "".join(chunks)
 
 
+_STATUS_ANNOTATION_RE = re.compile(
+    r"\s*[\(\[]\s*"
+    r"(?:updated|new|modified|created|changed|final|full|complete|added|"
+    r"rewritten|revised|edited|güncel|yeni|değişti)\s*[\)\]]\s*$",
+    re.IGNORECASE,
+)
+_PARTIAL_ANNOTATION_RE = re.compile(
+    r"[\(\[]\s*(?:partial|excerpt|parça|kısmi|devamı)\s*[\)\]]\s*$",
+    re.IGNORECASE,
+)
+# Ajanların kullanıcıya ait kalıcı direktif dosyalarını ezmesi engellenir.
+PROTECTED_PATHS = (".coddur/instructions.md", ".coddur/memory.md")
+
+
 def _safe_rel_path(raw: str) -> Optional[str]:
-    cleaned = raw.strip().strip("`'\"").replace("\\", "/")
+    cleaned = raw.strip().strip("`'\"").replace("\\", "/").strip()
+    # Model başlığa durum etiketi ekleyebiliyor: "app.py (Updated)". Bunu yol
+    # sanıp "app.py (Updated)" adında çöp dosya oluşturmayı engelle.
+    if _PARTIAL_ANNOTATION_RE.search(cleaned):
+        return None
+    cleaned = _STATUS_ANNOTATION_RE.sub("", cleaned).strip()
+    cleaned = cleaned.strip("`'\"").strip()
     if not cleaned or cleaned.startswith("/") or cleaned.startswith("~"):
         return None
     if re.match(r"^[A-Za-z]:/", cleaned):
@@ -118,7 +138,10 @@ def _safe_rel_path(raw: str) -> Optional[str]:
     parts = [p for p in cleaned.split("/") if p not in ("", ".")]
     if not parts or any(p == ".." for p in parts):
         return None
-    return "/".join(parts)
+    safe = "/".join(parts)
+    if safe.lower() in PROTECTED_PATHS:
+        return None
+    return safe
 
 
 def parse_file_blocks(reply: str) -> List[Tuple[str, str]]:
@@ -194,6 +217,8 @@ def apply_file_blocks(workspace: Path, blocks: Iterable[Tuple[str, str]]) -> Lis
     written: List[str] = []
     root = workspace.resolve()
     for rel, content in blocks:
+        if rel.strip().replace("\\", "/").lower() in PROTECTED_PATHS:
+            continue
         target = (workspace / rel).resolve()
         try:
             target.relative_to(root)

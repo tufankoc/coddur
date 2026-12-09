@@ -35,6 +35,22 @@ _CATASTROPHIC_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("system-halt", re.compile(r"(?:^|[;&|]\s*)(?:shutdown|reboot|poweroff|halt)\b", re.I)),
 ]
 
+# Proje sürekliliği: ajanların "silip baştan yapalım" refleksini deterministik
+# olarak engeller. Silme yalnızca kullanıcının açık talebiyle, tek dosya için
+# yapılabilir; toplu silme/sıfırlama hiçbir zaman otonom çalıştırılmaz.
+_DESTRUCTIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("project-reset", re.compile(r"\bgit\s+(?:reset|restore)\b", re.I)),
+    ("project-reset", re.compile(r"\bgit\s+checkout\s+(?:--\s+)?\.\s*(?:$|[;&|])", re.I)),
+    ("project-clean", re.compile(r"\bgit\s+clean\s+-[a-z]*[fd][a-z]*\b", re.I)),
+    ("bulk-delete", re.compile(r"\brm\s+-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)[a-z]*\s+\S", re.I)),
+    ("bulk-delete", re.compile(r"\brm\b(?=[^\n;&|]*-[a-z]*r)(?=[^\n;&|]*-[a-z]*f)", re.I)),
+    ("bulk-delete", re.compile(r"\bRemove-Item\b[^;&|\n]*-Recurse\b", re.I)),
+    ("bulk-delete", re.compile(r"\b(?:rd|rmdir)\s+/s\b", re.I)),
+    ("bulk-delete", re.compile(r"\bdel\s+/[a-z]*s\b", re.I)),
+    ("bulk-delete", re.compile(r"\bfind\b[^;&|\n]*\s-delete\b", re.I)),
+    ("bulk-delete", re.compile(r"\btruncate\s+-s\s*0\b", re.I)),
+]
+
 _HIGH_IMPACT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "remote-code-exec",
@@ -71,6 +87,18 @@ def check_command_safety(command: str) -> RiskAssessment:
                 allowed=False,
                 kind=kind,
                 reason=f"Yıkıcı komut engellendi ({kind}): `{text[:120]}`",
+            )
+
+    for kind, pattern in _DESTRUCTIVE_PATTERNS:
+        if pattern.search(text):
+            return RiskAssessment(
+                allowed=False,
+                kind=kind,
+                reason=(
+                    "Proje sürekliliği koruması: toplu silme/sıfırlama komutu engellendi "
+                    f"({kind}): `{text[:120]}`. Silme son çaredir ve yalnızca kullanıcının "
+                    "açık talebiyle tek tek yapılır."
+                ),
             )
 
     for kind, pattern in _HIGH_IMPACT_PATTERNS:

@@ -15,13 +15,14 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from coddur.app_runner import run_hint, start_app
 from coddur.assets import count_valid_images, validate_image, write_sidecar
 from coddur.config import CoddurConfig, DEFAULT_DATA_DIR, ModelProfile
-from coddur.directives import append_memory, ensure_directives, load_directives
+from coddur.directives import CONTINUITY_RULES, append_memory, ensure_directives, load_directives
 from coddur.direct_coder import NoFileBlocks, collect_workspace_files, direct_edit
 from coddur.guards import RepetitionGuard, review_workspace_diff
 from coddur.image_gen import generate_image, get_image_status
 from coddur.lmstudio import LMStudioBridge
 from coddur.memory import SageMemory
 from coddur.mcp_client import MCPStdioClient, load_mcp_servers
+from coddur.model_registry import get_model
 from coddur.orchestrator import build_aider_command, build_aider_env
 from coddur.pipeline import AgentStage, merge_pipeline_with_defaults
 from coddur.project_map import refresh_project_map
@@ -393,20 +394,71 @@ def _extract_json_todos(plan_text: str) -> List[Dict[str, str]]:
                 ).strip()
                 if len(title) < 4:
                     continue
-                todos.append(
-                    {
-                        "assigned_to": _normalize_role(
-                            str(item.get("role") or item.get("assigned_to") or "coder")
-                        ),
-                        "title": title,
-                        "custom_prompt": str(
-                            item.get("prompt") or item.get("custom_prompt") or ""
-                        ).strip(),
-                    }
-                )
+                todo = {
+                    "assigned_to": _normalize_role(
+                        str(item.get("role") or item.get("assigned_to") or "coder")
+                    ),
+                    "title": title,
+                    "custom_prompt": str(
+                        item.get("prompt") or item.get("custom_prompt") or ""
+                    ).strip(),
+                }
+                # Komutan JSON şablonunda model/bağımlılık belirtebilir; farklı
+                # LLM'ler aynı turda farklı TODO'ları üstlenir.
+                model = str(item.get("model") or "").strip()
+                if model:
+                    todo["model"] = model
+                depends = item.get("depends_on") or item.get("depends") or []
+                if isinstance(depends, list):
+                    todo["depends_on"] = [str(d) for d in depends if str(d).strip()]
+                todos.append(todo)
             if todos:
                 return todos
     return []
+
+
+WORKER_ROLES = (
+    "coder",
+    "researcher",
+    "illustrator",
+    "narrator",
+    "mcp",
+    "delegate",
+    "uncensored",
+)
+
+TODO_PLAN_TEMPLATE = """{
+  "todos": [
+    {
+      "role": "coder",
+      "title": "Short title (<= 80 chars)",
+      "prompt": "Exact, self-contained instructions for the assigned model",
+      "model": "optional model id (defaults to the role's configured model)",
+      "depends_on": [1]
+    }
+  ]
+}"""
+
+
+def limit_delegate_todos(
+    todos: List[Dict[str, str]], max_delegates: int = 1
+) -> List[Dict[str, str]]:
+    """Aynı turda açılabilecek [delegate] TODO sayısını sınırlar.
+
+    Alt ajanlar kendi alt ajanlarını açabildiği için sınırsız delegate, görev
+    ağacının kartopu gibi büyümesine yol açar. Varsayılan: tur başına 1.
+    """
+    if max_delegates < 0:
+        return todos
+    result: List[Dict[str, str]] = []
+    used = 0
+    for todo in todos:
+        if str(todo.get("assigned_to") or "").lower() == "delegate":
+            if used >= max_delegates:
+                continue
+            used += 1
+        result.append(todo)
+    return result
 
 
 def parse_commander_todos(plan_text: str, fallback_goal: str) -> List[Dict[str, str]]:
@@ -696,7 +748,10 @@ def group_todos_by_model(
         stage = by_role.get(role) or by_role.get("coder")
         if not stage:
             continue
-        key = (stage.role, stage.provider, stage.editor_model or stage.model)
+        # TODO'ya özel model varsa gruplama onu yansıtır; aksi halde rolün
+        # gerçek modeli (Aider'ın editör modeli değil) kullanılır.
+        effective_model = str(item.get("model") or "").strip() or stage.model
+        key = (stage.role, stage.provider, effective_model)
         if key not in buckets:
             buckets[key] = []
             order.append(key)
@@ -770,6 +825,27 @@ class PipelineEngine:
                 f"Görev süre bütçesi doldu ({limits['max_minutes']:.0f} dk). "
                 "CODDUR_MAX_TASK_MINUTES ortam değişkeniyle artırılabilir."
             )
+
+    def _validate_plan_model(self, stage: Optional[AgentStage], requested: str) -> str:
+        """Komutan JSON'unda istenen modeli kayıtlı/mevcut modellere karşı doğrular.
+
+        Küçük modeller "gpt-4" gibi var olmayan kimlikler uydurabildiği için
+        bilinmeyen model istekleri sessizce rolün kendi modeline düşer.
+        """
+        req = (requested or "").strip()
+        if not req or stage is None:
+            return ""
+        if req.lower() == (stage.model or "").lower():
+            return req
+        provider = self.config.providers.get(stage.provider)
+        if provider and provider.default_model and req.lower() == provider.default_model.lower():
+            return req
+        try:
+            if get_model(req):
+                return req
+        except Exception:
+            pass
+        return ""
 
     @staticmethod
     def _fallback_stage(stage: AgentStage) -> Optional[AgentStage]:
@@ -1434,7 +1510,7 @@ class PipelineEngine:
         parent = self.store.get_task(task_id) or {}
         meta = parent.get("metadata") or {}
         depth = int(meta.get("delegation_depth") or 0)
-        max_depth = int(os.environ.get("CODDUR_MAX_DELEGATION_DEPTH", "2"))
+        max_depth = int(os.environ.get("CODDUR_MAX_DELEGATION_DEPTH", "1"))
         if depth >= max_depth:
             raise RuntimeError(f"Alt ajan derinliği sınırı aşıldı ({max_depth}).")
 
@@ -1916,7 +1992,14 @@ class PipelineEngine:
         workspace = Path(task["workspace"]).expanduser().resolve()
         repo_url = (project["repo_url"] if project else "") or task.get("metadata", {}).get("repo_url", "")
         branch = (project["branch"] if project else "main") or "main"
-        test_cmd = task["test_cmd"] or (project["test_cmd"] if project else "auto")
+        # Proje test komutu, görev "auto" bırakıldığında kaybolmasın: proje ayarı
+        # otomatik algılamadan daha özgüldür (ör. pytest komutu).
+        task_test_cmd = str(task.get("test_cmd") or "").strip()
+        project_test_cmd = str((project or {}).get("test_cmd") or "").strip()
+        if not task_test_cmd or task_test_cmd.lower() == "auto":
+            test_cmd = project_test_cmd or task_test_cmd or "auto"
+        else:
+            test_cmd = task_test_cmd
         max_fix_cycles = int(project["max_fix_cycles"]) if project else 4
         call_counts: Dict[str, int] = {}
         self._task_limits[task_id] = {
@@ -2104,6 +2187,17 @@ class PipelineEngine:
                 "[illustrator] TODOs this cycle; use text, CSS/SVG or placeholder assets instead "
                 "and mention it in the report."
             )
+            # Alt ajan zincirinin kartopu gibi büyümesini engelle: varsayılan derinlik 1.
+            # Derinlik sınırına ulaşan görevler yeni [delegate] TODO'su açamaz.
+            delegation_depth = int(task.get("metadata", {}).get("delegation_depth") or 0)
+            max_delegation_depth = int(os.environ.get("CODDUR_MAX_DELEGATION_DEPTH", "1"))
+            delegation_note = (
+                "\n\nDELEGATION DISABLED: this task is already a delegated sub-task or the "
+                "delegation depth limit is reached. Do NOT assign [delegate] TODOs; do the work "
+                "directly with your other roles and models."
+                if delegation_depth >= max_delegation_depth
+                else ""
+            )
             await self._log(task_id, "[project-map] `.coddur/PROJECT_MAP.md` güncellendi (kütüphane, yapı & asset haritası).", on_log)
             snapshot = f"{project_map_md}\n\n{_collect_repo_snapshot(run_dir)}"
             if sage_block:
@@ -2243,20 +2337,27 @@ class PipelineEngine:
                         f"{workspace_tree(run_dir)}\n"
                         f"{docs_block[:6000]}"
                         f"{image_capability_note}"
+                        f"{delegation_note}"
+                        f"\n\n{CONTINUITY_RULES}\n"
                         f"{directives_block}"
                         f"{self._roster_block(project_key, 'lead')}\n\n"
                         f"Completed TODOs so far:\n{done_summary}\n\n"
                         f"Current State / Latest Report:\n{clip_text(last_report, 3200)}\n\n"
-                        "Assign concrete TODO items for this cycle with tailored prompts using: "
+                        "PLANNING FORMAT (preferred): reply with ONLY a JSON object that follows "
+                        f"exactly this template:\n{TODO_PLAN_TEMPLATE}\n"
+                        "Allowed roles: coder, researcher, illustrator, narrator, mcp, delegate, uncensored. "
+                        "Assign work to different roles/models when that is faster (the engine batches "
+                        "TODOs per model). Every TODO must be self-contained and must not repeat completed work. "
+                        "LEGACY FALLBACK (only if JSON is impossible): "
                         "`1. [coder] Short title | PROMPT: Exact instructions`. "
-                        "For visual assets use `N. [illustrator] Short title | PROMPT: detailed English image prompt` "
+                        "For visual assets use `[illustrator] ... | PROMPT: detailed English image prompt` "
                         "(separate multiple prompts with `||`; add [uncensored] for adult-only requests, never minors). "
-                        "For voice-over / narration audio use `N. [narrator] Short title | PROMPT: what should be said and in which language`. "
-                        "To call a configured MCP tool use `N. [mcp] Short title | MCP: server/tool {\"arg\": \"value\"}`. "
+                        "For voice-over / narration audio use `[narrator] ... | PROMPT: what should be said and in which language`. "
+                        "To call a configured MCP tool use `[mcp] ... | MCP: server/tool {\"arg\": \"value\"}`. "
                         "For a self-contained sub-project that deserves its own worktree and budget use "
-                        "`N. [delegate] Short title | PROMPT: complete sub-task`. "
+                        "`[delegate] ... | PROMPT: complete sub-task` (only when delegation is enabled above). "
                         "Order [illustrator] asset TODOs before [coder] TODOs that consume them. "
-                        "Cover every unmet requirement and user additional prompt above; do not repeat completed work. "
+                        "Cover every unmet requirement and user additional prompt above. "
                         "If everything is complete and tests pass, reply ONLY: ALL_DONE."
                     )
                     plan_text = await self._call_chat_stage(
@@ -2284,6 +2385,18 @@ class PipelineEngine:
                         todos = ensure_illustrator_todos(
                             todos, working_goal, count_valid_images(run_dir)
                         )
+                        allowed_delegates = (
+                            1 if delegation_depth < max_delegation_depth else 0
+                        )
+                        todos = limit_delegate_todos(todos, allowed_delegates)
+                        if not todos:
+                            todos = [
+                                {
+                                    "assigned_to": "coder",
+                                    "title": working_goal,
+                                    "custom_prompt": "",
+                                }
+                            ]
 
                 start_idx = len(master_todos) + 1
                 cycle_steps: List[Dict[str, object]] = [
@@ -2293,6 +2406,8 @@ class PipelineEngine:
                         "title": t["title"],
                         "assigned_to": t["assigned_to"],
                         "custom_prompt": t.get("custom_prompt", ""),
+                        "model": t.get("model", ""),
+                        "depends_on": t.get("depends_on", []),
                         "proof": "",
                         "status": "pending",
                         "done": False,
@@ -2324,6 +2439,34 @@ class PipelineEngine:
                         step["status"] = "running"
                         self.store.set_steps(task_id, master_todos)
                         tailored = str(step.get("custom_prompt") or "").strip()
+                        # Komutan JSON'da belirli bir model atadıysa yalnız bu TODO için
+                        # o modele geç; rolün diğer TODO'ları kendi modelinde kalır.
+                        step_stage = stage_obj
+                        requested_model = str(step.get("model") or "").strip()
+                        step_model = self._validate_plan_model(stage_obj, requested_model)
+                        if requested_model and not step_model:
+                            # Küçük modeller var olmayan model kimliği uydurabilir; sessizce
+                            # rolün kendi modeline düş ve TODO'daki değeri temizle.
+                            step["model"] = ""
+                            await self._log(
+                                task_id,
+                                f"[tur {cycle} • {role_name}] Bilinmeyen model '{requested_model}' "
+                                f"yok sayıldı; {stage_obj.model} kullanılıyor.",
+                                on_log,
+                            )
+                        if stage_obj and step_model and step_model != stage_obj.model:
+                            step_stage = stage_obj.model_copy(
+                                update={
+                                    "model": step_model,
+                                    "editor_model": None,
+                                    "label": f"{stage_obj.label} ({step_model})",
+                                }
+                            )
+                            await self._log(
+                                task_id,
+                                f"[tur {cycle} • {role_name}] TODO #{step['index']} özel model: {step_model}",
+                                on_log,
+                            )
                         step_user_block, step_user_count = _format_live_user_prompts()
                         if step_user_count > seen_user_prompt_count:
                             seen_user_prompt_count = step_user_count
@@ -2370,13 +2513,15 @@ class PipelineEngine:
                             + (f"\n\n{memory_block}" if memory_block else "")
                             + skills_block
                             + directives_block
+                            + "\n\n"
+                            + CONTINUITY_RULES
                             + self._roster_block(project_key, role_name)
                         )
                         if role_name == "coder":
                             coder_steps_run += 1
                         try:
                             if role_name == "coder":
-                                code = await self._run_coder_step(task_id, run_dir, stage_obj, instruction, "", on_log)
+                                code = await self._run_coder_step(task_id, run_dir, step_stage, instruction, "", on_log)
                                 if code != 0:
                                     raise RuntimeError(f"Kodlayıcı süreci {code} çıkış koduyla bitti.")
                                 step["proof"] = f"kodlayıcı çıkış kodu {code}"
@@ -2386,14 +2531,14 @@ class PipelineEngine:
                                         "Görsel motoru hazır değil (model indiriliyor); [illustrator] TODO'su atlandı."
                                     )
                                 generated_assets = await self._run_image_step(
-                                    task_id, run_dir, stage_obj, step, on_log
+                                    task_id, run_dir, step_stage, step, on_log
                                 )
                                 step["proof"] = ", ".join(generated_assets)
                                 for asset in generated_assets:
                                     all_completed_titles.append(f"Görsel üretildi: {asset}")
                             elif role_name == "narrator":
                                 narration = await self._call_chat_stage(
-                                    stage_obj,
+                                    step_stage,
                                     instruction
                                     + "\n\nWrite ONLY the text to be spoken aloud (no headings, no markdown, "
                                     "no stage directions). Match the requested language and keep it natural.",
@@ -2431,12 +2576,12 @@ class PipelineEngine:
                                 step["proof"] = f"MCP yanıtı {len(mcp_result)} karakter"
                             elif role_name == "delegate":
                                 delegate_summary = await self._run_delegate_step(
-                                    task_id, run_dir, stage_obj, step, on_log
+                                    task_id, run_dir, step_stage, step, on_log
                                 )
                                 step["proof"] = delegate_summary
                             else:
                                 chat_reply = await self._call_chat_stage(
-                                    stage_obj,
+                                    step_stage,
                                     instruction,
                                     call_counts,
                                     task_id=task_id,

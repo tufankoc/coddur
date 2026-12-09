@@ -22,7 +22,13 @@ from coddur.config import (
     ROOT_DIR,
     load_config,
 )
-from coddur.engine import PipelineEngine, recover_stale_tasks
+from coddur.directives import CONTINUITY_RULES
+from coddur.engine import (
+    TODO_PLAN_TEMPLATE,
+    WORKER_ROLES,
+    PipelineEngine,
+    recover_stale_tasks,
+)
 from coddur.followup import create_followup_if_needed, recover_pending_followups
 from coddur.image_gen import GENERATED_DIR, generate_image, get_image_status, install_image_models
 from coddur.orchestrator import CoddurOrchestrator, build_external_advisor_packet
@@ -586,6 +592,19 @@ def create_app() -> FastAPI:
         stages = load_default_pipeline()
         return {"pipeline": [s.model_dump() for s in stages]}
 
+    @app.get("/api/pipeline/todo-template")
+    async def pipeline_todo_template() -> dict:
+        """Baş Komutan'ın JSON TODO planı şablonu ve süreklilik kuralları.
+
+        Farklı roller/modeller aynı turda farklı TODO'ları üstlenebilir; bu
+        uç nokta istemcilerin aynı şemayı kullanmasını sağlar.
+        """
+        return {
+            "template": TODO_PLAN_TEMPLATE,
+            "roles": list(WORKER_ROLES),
+            "continuity_rules": CONTINUITY_RULES,
+        }
+
     @app.get("/api/projects")
     async def list_projects() -> dict:
         local_projects = store.list_projects()
@@ -755,7 +774,13 @@ def create_app() -> FastAPI:
             workspace = str(DEFAULT_WORKSPACES_DIR / slug)
         else:
             workspace = str(DEFAULT_WORKSPACES_DIR / "default")
-        test_cmd = req.test_cmd or (project["test_cmd"] if project else "")
+        # Görev "auto" bırakıldıysa projenin açık test komutu kaybolmasın.
+        req_test_cmd = (req.test_cmd or "").strip()
+        project_test_cmd = str((project or {}).get("test_cmd") or "").strip()
+        if not req_test_cmd or req_test_cmd.lower() == "auto":
+            test_cmd = project_test_cmd or req_test_cmd or "auto"
+        else:
+            test_cmd = req_test_cmd
         merged_pipeline = [
             s.model_dump()
             for s in merge_pipeline_with_defaults(
