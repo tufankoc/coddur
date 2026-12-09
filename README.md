@@ -45,6 +45,20 @@ RTX 5060 (8 GB VRAM) + LM Studio + NVIDIA NIM ücretsiz bulut + Aider tabanlı h
 - **Otomatik indirme:** Üretim başlatıldığında motor veya model eksikse Windows'ta indirme kendiliğinden arka planda başlar (çift indirme engellenir); durum sayfası ilerlemeyi otomatik tazeler.
 - **Zincir içi görsel ajanı:** Baş Komutan `[illustrator]` TODO'ları atadığında görseller otomatik üretilip projenin `assets/generated/` klasörüne yazılır. Tek TODO'da çoklu görsel için promptları `||` ile ayırın. +18/sansürsüz istekler sansürsüz model modunda çalışır; **yalnızca yetişkinler** için geçerlidir, reşit olmayan + cinsel içerik motor tarafından reddedilir.
 - Windows PC kapalıyken görsel üretimi bu makinede kurulu motor varsa yerelde denenir; yoksa net bir hata döner.
+- **Qwen-Image 2.1** de desteklenir (`Qwen-Image-2.1-Turbo-Q4_K_S.gguf` + `Qwen3VL-8B-Instruct-Q4_K_M.gguf` + `qwen_image_2.1_vae_bf16.safetensors`). 8 GB VRAM'de CPU offload ile yavaş ama yüksek kalitededir; `CODDUR_IMAGE_MODEL=qwen-image-2.1-turbo` ile açıkça seçilir.
+- Üretilen her dosya doğrulanır (gerçek görsel başlığı, boyut) ve yanına `.json` sidecar yazılır: prompt, model, en-boy, nitelikler. Metni `.png` olarak kaydeden sahte çıktılar reddedilir; coder metadata'yı uydurmaz, sidecar'ı okur.
+- Görsel TODO'ları her turda yeniden üretilmez: workspace'teki geçerli görsel sayısı ölçülür, yalnız eksik olan üretilir.
+
+## Model Kaydı ve Benchmark
+
+- `config/models.yaml`: her model quant, VRAM, bağlam, hız sınıfı ve yetenekleriyle tanımlanır (`reasoning`, `code`, `vision`, `uncensored`, `tts`, `image`...). "Ana model" yoktur; roller yeteneğe göre seçilir.
+- `scripts/model_bench.py`: 12 sabit görevle bir modeli ölçer; geçme oranı, süre ve tok/s değerlerini `data/model_bench.json`'a yazar. Bir modeli ana model yapmadan önce bu tabloya bakın.
+- 8 GB VRAM'de (RTX 5060) 16 GB+ ağırlıklı modeller CPU offload ile 2-5 tok/s'ye düşer; benchmark bunu sayısal olarak gösterir.
+
+## Anlatıcı (TTS)
+
+- `[narrator]` TODO'ları senaryoyu yazar ve yerel TTS ile sese çevirir: Windows'ta SAPI, macOS'ta `say`, kuruluysa Piper (`models/tts/*.onnx`).
+- TTS yoksa görev patlamaz: senaryo `assets/audio/narration_N.txt` olarak kaydedilir.
 
 ## Proje Gereklilikleri ile Otonom Çalışma
 
